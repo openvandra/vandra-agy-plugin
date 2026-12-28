@@ -1,0 +1,915 @@
+package agy
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/openvandra/vandra-agy-plugin/internal/herdr"
+	"github.com/openvandra/vandra-agy-plugin/internal/mcpshim"
+	"github.com/openvandra/vandra-agy-plugin/internal/rpc"
+)
+
+const (
+	labelSession = "vandra_session"
+	labelAgent   = "vandra_agent"
+	agentTag     = "agy"
+)
+
+var reLogConv = regexp.MustCompile(`(?i)\]\s+streaming conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b`)
+
+type sessionRef struct {
+	ID         string         `json:"id"`
+	Cwd        string         `json:"cwd"`
+	Native     string         `json:"native"`
+	Permission string         `json:"permission"`
+	Model      string         `json:"model"`
+	Effort     string         `json:"effort"`
+	Tools      []mcpshim.Tool `json:"tools"`
+}
+
+type sessionState struct {
+	id         string
+	cwd        string
+	termAddr   string
+	native     string
+	logPath    string
+	permission string
+	model      string
+	effort     string
+	mcpToken   string
+}
+
+// Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by herdr-core.
+type Plugin struct {
+	conn       *rpc.Conn
+	herdr      *herdr.Client
+	broker     *mcpshim.Broker
+	dir        string
+	program    string
+	selfBinary string
+	appDataDir string
+	detached   bool
+
+	mu       sync.Mutex
+	sessions map[string]*sessionState
+	models   []Model
+	viewers  sync.Map // out -> *terminalViewer
+}
+
+// New constructs a Plugin. If hc is nil, a default herdr-core client is created.
+func New(hc *herdr.Client, selfBinary string) *Plugin {
+	if hc == nil {
+		hc = herdr.NewClient("", "")
+	}
+	return &Plugin{
+		herdr:      hc,
+		selfBinary: selfBinary,
+		appDataDir: AppDataDir(),
+		sessions:   make(map[string]*sessionState),
+	}
+}
+
+// AttachConn binds the JSON-RPC connection before running.
+func (p *Plugin) AttachConn(c *rpc.Conn) { p.conn = c }
+
+// Close releases plugin resources. If detach was called, running herdr-core
+// terminals are kept alive for the next Vandra Node; otherwise terminals
+// started during this plugin lifetime are terminated cleanly.
+func (p *Plugin) Close() {
+	p.mu.Lock()
+	detached := p.detached
+	var addrs []string
+	if !detached {
+		for _, st := range p.sessions {
+			if st.termAddr != "" {
+				addrs = append(addrs, st.termAddr)
+			}
+		}
+		clear(p.sessions)
+	}
+	p.mu.Unlock()
+	if len(addrs) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		for _, addr := range addrs {
+			_ = p.herdr.Kill(ctx, addr)
+		}
+		cancel()
+	}
+	if p.broker != nil {
+		_ = p.broker.Close()
+	}
+}
+
+// Handle dispatches one Vandra agent/3 JSON-RPC call.
+func (p *Plugin) Handle(ctx context.Context, id int64, method string, params json.RawMessage) (any, error) {
+	if method == "initialize" {
+		return p.handleInitialize(params)
+	}
+	if p.dir == "" {
+		return nil, errors.New("plugin not initialized")
+	}
+	switch method {
+	case "turn":
+		return rpc.Empty{}, p.handleTurn(ctx, params)
+	case "transcript":
+		return p.handleTranscript(params)
+	case "read":
+		return p.handleRead(params)
+	case "stream":
+		return rpc.Empty{}, p.handleStream(ctx, id, params)
+	case "history":
+		return p.handleHistory(params)
+	case "models":
+		return p.handleModels(ctx, false)
+	case "discoverModels":
+		_, err := p.handleModels(ctx, true)
+		return rpc.Empty{}, err
+	case "commands":
+		return map[string]any{"commands": SlashCommands()}, nil
+	case "plan-limits":
+		return map[string]any{"windows": FetchPlanLimits(ctx, p.program)}, nil
+	case "steer":
+		return rpc.Empty{}, p.handleSteer(ctx, params)
+	case "compact":
+		return rpc.Empty{}, p.handleCompact(ctx, params)
+	case "set-permission":
+		return rpc.Empty{}, p.handleSetPermission(ctx, params)
+	case "installed":
+		return map[string]any{"installed": p.program}, nil
+	case "processes":
+		return p.handleProcesses(ctx)
+	case "stop-session", "stop-for-archive":
+		return rpc.Empty{}, p.handleStopSession(ctx, params)
+	case "start-session":
+		return rpc.Empty{}, p.handleStartSession(ctx, params)
+	case "stop-resting":
+		return rpc.Empty{}, p.handleStopResting(ctx)
+	case "dormant":
+		return p.handleDormant(ctx, params)
+	case "detach":
+		p.mu.Lock()
+		p.detached = true
+		p.mu.Unlock()
+		return rpc.Empty{}, nil
+	case "terminal-attach":
+		return p.handleTerminalAttach(ctx, params)
+	case "terminal-input":
+		return p.handleTerminalInput(ctx, params)
+	case "terminal-resize":
+		return p.handleTerminalResize(ctx, params)
+	case "terminal-release":
+		return p.handleTerminalRelease(ctx, params)
+	case "terminal-focus":
+		return p.handleTerminalFocus(ctx, params)
+	case "terminal-facts":
+		return p.handleTerminalFacts(ctx, params)
+	case "terminal-put":
+		return p.handleTerminalPut(ctx, params)
+	case "terminal-stop":
+		return p.handleTerminalStop(ctx, params)
+	default:
+		return nil, rpc.ErrNoMethod
+	}
+}
+
+func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
+	var in struct {
+		Protocol int      `json:"protocol"`
+		Dir      string   `json:"dir"`
+		Program  string   `json:"program"`
+		Path     []string `json:"path"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return nil, err
+	}
+	if in.Protocol != rpc.Protocol {
+		return nil, fmt.Errorf("Node speaks protocol %d, plugin speaks %d", in.Protocol, rpc.Protocol)
+	}
+	if in.Dir == "" {
+		return nil, fmt.Errorf("%w: dir required", rpc.ErrParams)
+	}
+	if err := os.MkdirAll(filepath.Join(in.Dir, "logs"), 0o700); err != nil {
+		return nil, err
+	}
+	program := in.Program
+	if program == "" {
+		program = findAgy(in.Path)
+	}
+	if program == "" {
+		return nil, errors.New("agy executable not found")
+	}
+	broker, err := mcpshim.NewBroker(filepath.Join(in.Dir, "mcp.sock"))
+	if err != nil {
+		return nil, fmt.Errorf("start MCP broker: %w", err)
+	}
+	if p.selfBinary != "" {
+		if err := mcpshim.EnsureAGYPluginConfig(p.selfBinary); err != nil {
+			log.Printf("vandra-agy-plugin: warning: could not write agy MCP plugin config: %v", err)
+		}
+	}
+	p.dir = in.Dir
+	p.program = program
+	p.broker = broker
+
+	return map[string]any{
+		"protocol": rpc.Protocol,
+		"capabilities": []string{
+			"terminal_stream",
+			"models",
+			"discoverModels",
+			"commands",
+			"plan_limits",
+			"usage",
+			"usage-linewise",
+			"steer",
+			"compact",
+			"permission",
+			"installed",
+			"processes",
+			"stops",
+			"resting",
+			"dormant",
+			"stop-for-archive",
+		},
+		"permissions": []map[string]any{
+			{
+				"id":          "accept-edits",
+				"label":       "Accept edits",
+				"description": "Auto-approve file edits and ask for shell commands",
+				"risk":        "PERMISSION_RISK_AUTO_EDIT",
+				"default":     true,
+			},
+			{
+				"id":          "plan",
+				"label":       "Plan",
+				"description": "Plan changes before executing edits or commands",
+				"risk":        "PERMISSION_RISK_READ_ONLY",
+			},
+			{
+				"id":          "auto",
+				"label":       "Auto",
+				"description": "Auto-approve actions within workspace",
+				"risk":        "PERMISSION_RISK_FULL",
+			},
+		},
+		"resume": "agy --conversation {id}",
+	}, nil
+}
+
+func findAgy(extraPath []string) string {
+	for _, dir := range extraPath {
+		cand := filepath.Join(dir, "agy")
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("agy"); err == nil {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cand := filepath.Join(home, ".local", "bin", "agy")
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows int, display herdr.Display) (*sessionState, error) {
+	p.mu.Lock()
+	existing := p.sessions[s.ID]
+	p.mu.Unlock()
+
+	if existing != nil && existing.termAddr != "" {
+		if t, err := p.herdr.Get(ctx, existing.termAddr); err == nil && t.State == "live" {
+			return existing, nil
+		}
+	}
+
+	// Re-discover an existing live terminal kept by herdr-core across Node restarts.
+	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil && len(terms) > 0 {
+		t := terms[0]
+		st := &sessionState{
+			id:         s.ID,
+			cwd:        s.Cwd,
+			termAddr:   t.Address,
+			native:     s.Native,
+			logPath:    filepath.Join(p.dir, "logs", s.ID+".log"),
+			permission: s.Permission,
+			model:      s.Model,
+			effort:     s.Effort,
+		}
+		if p.broker != nil {
+			st.mcpToken = p.broker.RegisterSession(s.ID, s.Tools)
+		}
+		p.mu.Lock()
+		p.sessions[s.ID] = st
+		p.mu.Unlock()
+		return st, nil
+	}
+
+	logPath := filepath.Join(p.dir, "logs", s.ID+".log")
+	argv := []string{p.program, "--no-server", "--log-file", logPath}
+	mode := s.Permission
+	if mode == "" {
+		mode = "accept-edits"
+	}
+	argv = append(argv, "--mode", mode)
+	if s.Model != "" {
+		argv = append(argv, "--model", s.Model)
+	}
+	if s.Effort != "" {
+		argv = append(argv, "--effort", s.Effort)
+	}
+	if s.Native != "" {
+		argv = append(argv, "--conversation", s.Native)
+	}
+
+	env := map[string]string{}
+	for _, k := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR"} {
+		if v := os.Getenv(k); v != "" {
+			env[k] = v
+		}
+	}
+	var token string
+	if p.broker != nil {
+		token = p.broker.RegisterSession(s.ID, s.Tools)
+		env[mcpshim.EnvSocket] = p.broker.Socket()
+		env[mcpshim.EnvSession] = s.ID
+		env[mcpshim.EnvToken] = token
+	}
+	if cols <= 0 || rows <= 0 {
+		cols, rows = 120, 40
+	}
+	var dispPtr *herdr.Display
+	if display != (herdr.Display{}) {
+		dispPtr = &display
+	}
+	term, err := p.herdr.Run(ctx, herdr.RunOptions{
+		Argv:    argv,
+		Cwd:     s.Cwd,
+		Env:     env,
+		Labels:  map[string]string{labelSession: s.ID, labelAgent: agentTag},
+		Cols:    cols,
+		Rows:    rows,
+		Display: dispPtr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	st := &sessionState{
+		id:         s.ID,
+		cwd:        s.Cwd,
+		termAddr:   term.Address,
+		native:     s.Native,
+		logPath:    logPath,
+		permission: mode,
+		model:      s.Model,
+		effort:     s.Effort,
+		mcpToken:   token,
+	}
+	p.mu.Lock()
+	p.sessions[s.ID] = st
+	p.mu.Unlock()
+	return st, nil
+}
+
+func (p *Plugin) discoverNativeID(st *sessionState) string {
+	if st.native != "" {
+		return st.native
+	}
+	data, err := os.ReadFile(st.logPath)
+	if err != nil {
+		return ""
+	}
+	matches := reLogConv.FindAllSubmatch(data, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	st.native = string(matches[len(matches)-1][1])
+	return st.native
+}
+
+func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
+	var in struct {
+		Out     string     `json:"out"`
+		Session sessionRef `json:"session"`
+		Prompt  struct {
+			Text  string `json:"text"`
+			Files []struct {
+				Path string `json:"path"`
+			} `json:"files"`
+		} `json:"prompt"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return err
+	}
+
+	st, err := p.ensureTerminal(ctx, in.Session, 120, 40, herdr.Display{})
+	if err != nil {
+		return err
+	}
+
+	// Bind Vandra MCP tools callback for the lifetime of this turn.
+	if p.broker != nil {
+		_, release := p.broker.BindTurn(in.Session.ID, in.Session.Tools, func(callCtx context.Context, callID, tool string, args json.RawMessage) (string, error) {
+			var res struct {
+				Text string `json:"text"`
+			}
+			err := p.conn.Call(callCtx, "output/call", map[string]any{
+				"out":  in.Out,
+				"call": callID,
+				"tool": tool,
+				"args": string(args),
+			}, &res)
+			return res.Text, err
+		})
+		defer release()
+	}
+
+	// Wait briefly for AGY TUI to reach its initial prompt if freshly started.
+	waitReady := time.NewTimer(10 * time.Second)
+	defer waitReady.Stop()
+	readyTick := time.NewTicker(150 * time.Millisecond)
+	defer readyTick.Stop()
+readyLoop:
+	for {
+		if screen, err := p.herdr.Read(ctx, st.termAddr, 0); err == nil {
+			if AnalyzeScreen(screen).Idle {
+				break readyLoop
+			}
+		}
+		select {
+		case <-readyTick.C:
+		case <-waitReady.C:
+			break readyLoop
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+
+	// Apply mid-session model / effort / permission changes if changed since launch.
+	if in.Session.Model != "" && in.Session.Model != st.model {
+		_ = p.herdr.Send(ctx, st.termAddr, "/model "+in.Session.Model)
+		st.model = in.Session.Model
+	}
+	if in.Session.Effort != "" && in.Session.Effort != st.effort {
+		_ = p.herdr.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
+		st.effort = in.Session.Effort
+	}
+
+	// Record baseline transcript offset before sending prompt.
+	nativeID := st.native
+	if nativeID == "" {
+		nativeID = p.discoverNativeID(st)
+	}
+	var offset int64
+	if nativeID != "" {
+		if fi, err := os.Stat(TranscriptPath(p.appDataDir, nativeID)); err == nil {
+			offset = fi.Size()
+		}
+	}
+
+	// Build prompt text with any attached file paths.
+	promptText := in.Prompt.Text
+	for _, f := range in.Prompt.Files {
+		if f.Path != "" {
+			if promptText != "" {
+				promptText += "\n"
+			}
+			promptText += f.Path
+		}
+	}
+	if err := p.herdr.Send(ctx, st.termAddr, promptText); err != nil {
+		return err
+	}
+
+	bound := in.Session.Native != ""
+	var sawBusy, sawReply bool
+	idlePolls := 0
+	var idleSince time.Time
+	lastDialogSig := ""
+	started := time.Now()
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+
+	flushTranscript := func() {
+		if nativeID == "" {
+			nativeID = p.discoverNativeID(st)
+		}
+		if nativeID != "" && !bound {
+			if err := p.conn.Call(ctx, "output/bind", map[string]any{"out": in.Out, "native": nativeID}, nil); err == nil {
+				bound = true
+			}
+		}
+		if nativeID == "" {
+			return
+		}
+		tp := TranscriptPath(p.appDataDir, nativeID)
+		lines, nextPos, err := ReadRange(tp, offset, 0, 128, 1<<20, true, false)
+		if err != nil || nextPos <= offset {
+			return
+		}
+		offset = nextPos
+		for _, lr := range lines {
+			for _, it := range lr.Items {
+				if it.AgentText != nil || it.Reasoning != nil || it.ToolCall != nil {
+					sawReply = true
+				}
+				_ = p.conn.Call(ctx, "output/live", map[string]any{
+					"out":  in.Out,
+					"item": it.LiveJSON(),
+				}, nil)
+			}
+		}
+	}
+
+	cancelTurn := func() error {
+		cause := context.Cause(ctx)
+		if errors.Is(cause, rpc.ErrDetached) {
+			return cause
+		}
+		intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = p.herdr.Interrupt(intCtx, st.termAddr, 3)
+		cancel()
+		return &rpc.KindError{Kind: "turn_stopped", Message: "turn stopped"}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return cancelTurn()
+		case <-poll.C:
+		}
+
+		flushTranscript()
+
+		// Check terminal health and screen state.
+		termInfo, err := p.herdr.Get(ctx, st.termAddr)
+		if ctx.Err() != nil {
+			return cancelTurn()
+		}
+		if err != nil || termInfo.State != "live" {
+			return &rpc.KindError{Kind: "transient", Message: "agy terminal exited during turn"}
+		}
+		screen, err := p.herdr.Read(ctx, st.termAddr, 0)
+		if ctx.Err() != nil {
+			return cancelTurn()
+		}
+		if err != nil {
+			continue
+		}
+		ss := AnalyzeScreen(screen)
+		if ss.Busy {
+			sawBusy = true
+			idlePolls = 0
+			idleSince = time.Time{}
+			lastDialogSig = ""
+			continue
+		}
+		if ss.Dialog != nil {
+			idlePolls = 0
+			idleSince = time.Time{}
+			sig := ss.Dialog.Title + "|" + strconv.Itoa(len(ss.Dialog.Options))
+			if sig != lastDialogSig {
+				lastDialogSig = sig
+				if err := p.askDialog(ctx, in.Out, st.termAddr, ss.Dialog); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if ss.Idle {
+			idlePolls++
+			if idleSince.IsZero() {
+				idleSince = time.Now()
+			}
+			// Require two consecutive idle observations after a reply (to avoid
+			// flickering between tool calls), or a 1.5s grace period after busy
+			// so transcript.jsonl finishes flushing.
+			if (sawReply && idlePolls >= 2) || (sawBusy && time.Since(started) > time.Second && time.Since(idleSince) >= 1500*time.Millisecond) {
+				flushTranscript()
+				return nil
+			}
+		} else {
+			idlePolls = 0
+			idleSince = time.Time{}
+		}
+	}
+}
+
+func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
+	opts := make([]map[string]any, 0, len(dlg.Options))
+	for _, o := range dlg.Options {
+		opts = append(opts, map[string]any{
+			"id":    strconv.Itoa(o.Number),
+			"label": o.Label,
+		})
+	}
+	var ans struct {
+		Option string `json:"option"`
+	}
+	err := p.conn.Call(ctx, "output/ask", map[string]any{
+		"out": out,
+		"request": map[string]any{
+			"id": fmt.Sprintf("ask-%d", time.Now().UnixNano()),
+			"permission": map[string]any{
+				"tool":    "agy",
+				"title":   dlg.Title,
+				"detail":  dlg.Detail,
+				"options": opts,
+			},
+		},
+	}, &ans)
+	if err != nil {
+		return err
+	}
+	if ans.Option == "" {
+		return p.herdr.Keys(ctx, termAddr, "esc")
+	}
+	return p.herdr.Keys(ctx, termAddr, ans.Option, "enter")
+}
+
+func (p *Plugin) handleTranscript(params json.RawMessage) (any, error) {
+	var s sessionRef
+	if err := rpc.Decode(params, &s); err != nil {
+		return nil, err
+	}
+	native := s.Native
+	if native == "" {
+		p.mu.Lock()
+		if st := p.sessions[s.ID]; st != nil {
+			native = st.native
+		}
+		p.mu.Unlock()
+	}
+	if native == "" {
+		return map[string]any{"path": filepath.Join(p.dir, "empty-"+s.ID+".jsonl")}, nil
+	}
+	return map[string]any{"path": TranscriptPath(p.appDataDir, native)}, nil
+}
+
+func (p *Plugin) handleRead(params json.RawMessage) (any, error) {
+	var in struct {
+		Range *struct {
+			Path     string    `json:"path"`
+			From     rpc.Int64 `json:"from"`
+			To       rpc.Int64 `json:"to"`
+			MaxLines int       `json:"maxLines"`
+			MaxBytes rpc.Int64 `json:"maxBytes"`
+		} `json:"range"`
+		Lines *struct {
+			Lines []string `json:"lines"`
+		} `json:"lines"`
+		Project bool            `json:"project"`
+		Meter   json.RawMessage `json:"meter"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return nil, err
+	}
+	meter := len(in.Meter) > 0 && string(in.Meter) != "null"
+	var read []rpc.LineRead
+	switch {
+	case in.Range != nil:
+		var err error
+		read, _, err = ReadRange(in.Range.Path, int64(in.Range.From), int64(in.Range.To), in.Range.MaxLines, int64(in.Range.MaxBytes), in.Project, meter)
+		if err != nil {
+			return nil, err
+		}
+	case in.Lines != nil:
+		read = make([]rpc.LineRead, 0, len(in.Lines.Lines))
+		for _, b64 := range in.Lines.Lines {
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid line base64", rpc.ErrParams)
+			}
+			read = append(read, ProjectLine(raw, "", in.Project, meter))
+		}
+	}
+	return map[string]any{
+		"read": base64.StdEncoding.EncodeToString(rpc.EncodeLinesRead(read)),
+	}, nil
+}
+
+func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.RawMessage) error {
+	var in struct {
+		Range struct {
+			Path     string    `json:"path"`
+			From     rpc.Int64 `json:"from"`
+			To       rpc.Int64 `json:"to"`
+			MaxLines int       `json:"maxLines"`
+			MaxBytes rpc.Int64 `json:"maxBytes"`
+		} `json:"range"`
+		Project bool            `json:"project"`
+		Meter   json.RawMessage `json:"meter"`
+		Window  int             `json:"window"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return err
+	}
+	window := in.Window
+	if window <= 0 || window > rpc.MaxWindow {
+		window = 1
+	}
+	room, done := p.conn.Room(callID, window)
+	defer done()
+	meter := len(in.Meter) > 0 && string(in.Meter) != "null"
+	pos := int64(in.Range.From)
+	to := int64(in.Range.To)
+	maxBytes := int64(in.Range.MaxBytes)
+	for {
+		lines, nextPos, err := ReadRange(in.Range.Path, pos, to, in.Range.MaxLines, maxBytes, in.Project, meter)
+		if err != nil {
+			return err
+		}
+		if len(lines) == 0 {
+			return nil
+		}
+		select {
+		case <-room:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		p.conn.Notify("stream/chunk", map[string]any{
+			"stream": strconv.FormatInt(callID, 10),
+			"read":   base64.StdEncoding.EncodeToString(rpc.EncodeLinesRead(lines)),
+		})
+		pos = nextPos
+		if to > 0 && pos >= to {
+			return nil
+		}
+	}
+}
+
+func (p *Plugin) handleHistory(params json.RawMessage) (any, error) {
+	var in struct {
+		Limit int `json:"limit"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return nil, err
+	}
+	return map[string]any{"sessions": ListHistory(p.appDataDir, in.Limit)}, nil
+}
+
+func (p *Plugin) handleModels(ctx context.Context, refresh bool) (any, error) {
+	p.mu.Lock()
+	cached := p.models
+	p.mu.Unlock()
+	if !refresh && len(cached) > 0 {
+		return map[string]any{"models": cached}, nil
+	}
+	models, err := FetchModels(ctx, p.program)
+	if err != nil {
+		if len(cached) > 0 {
+			return map[string]any{"models": cached}, nil
+		}
+		return map[string]any{"models": []Model{}}, nil
+	}
+	p.mu.Lock()
+	p.models = models
+	p.mu.Unlock()
+	return map[string]any{"models": models}, nil
+}
+
+func (p *Plugin) handleSteer(ctx context.Context, params json.RawMessage) error {
+	var in struct {
+		Session sessionRef `json:"session"`
+		Prompt  struct {
+			Text string `json:"text"`
+		} `json:"prompt"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	st := p.sessions[in.Session.ID]
+	p.mu.Unlock()
+	if st == nil || st.termAddr == "" {
+		return &rpc.KindError{Kind: "steer_refused", Message: "session terminal is not running"}
+	}
+	return p.herdr.Send(ctx, st.termAddr, in.Prompt.Text)
+}
+
+func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) error {
+	var in struct {
+		Session      sessionRef `json:"session"`
+		Instructions string     `json:"instructions"`
+	}
+	if err := rpc.Decode(params, &in); err != nil {
+		return err
+	}
+	st, err := p.ensureTerminal(ctx, in.Session, 120, 40, herdr.Display{})
+	if err != nil {
+		return err
+	}
+	cmd := "/compact"
+	if s := strings.TrimSpace(in.Instructions); s != "" {
+		cmd += " " + s
+	}
+	return p.herdr.Send(ctx, st.termAddr, cmd)
+}
+
+func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage) error {
+	var s sessionRef
+	if err := rpc.Decode(params, &s); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	st := p.sessions[s.ID]
+	if st != nil {
+		st.permission = s.Permission
+	}
+	p.mu.Unlock()
+	if st == nil || st.termAddr == "" || s.Permission == "" {
+		return nil
+	}
+	return p.herdr.Send(ctx, st.termAddr, "/mode "+s.Permission)
+}
+
+func (p *Plugin) handleProcesses(ctx context.Context) (any, error) {
+	terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag})
+	if err != nil {
+		return map[string]any{"processes": []any{}}, nil
+	}
+	procs := make([]map[string]any, 0, len(terms))
+	for _, t := range terms {
+		sid := t.Labels[labelSession]
+		if sid == "" {
+			continue
+		}
+		idle := t.Status != nil && (t.Status.State == "idle" || t.Status.State == "done")
+		procs = append(procs, map[string]any{
+			"id":   sid,
+			"pid":  t.PID,
+			"idle": idle,
+		})
+	}
+	return map[string]any{"processes": procs}, nil
+}
+
+func (p *Plugin) handleStopSession(ctx context.Context, params json.RawMessage) error {
+	var s sessionRef
+	if err := rpc.Decode(params, &s); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	st := p.sessions[s.ID]
+	delete(p.sessions, s.ID)
+	p.mu.Unlock()
+	if st != nil && st.termAddr != "" {
+		return p.herdr.Kill(ctx, st.termAddr)
+	}
+	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil {
+		for _, t := range terms {
+			_ = p.herdr.Kill(ctx, t.Address)
+		}
+	}
+	return nil
+}
+
+func (p *Plugin) handleStartSession(ctx context.Context, params json.RawMessage) error {
+	var s sessionRef
+	if err := rpc.Decode(params, &s); err != nil {
+		return err
+	}
+	_, err := p.ensureTerminal(ctx, s, 120, 40, herdr.Display{})
+	return err
+}
+
+func (p *Plugin) handleStopResting(ctx context.Context) error {
+	terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag})
+	if err != nil {
+		return nil
+	}
+	for _, t := range terms {
+		_ = p.herdr.Kill(ctx, t.Address)
+	}
+	p.mu.Lock()
+	clear(p.sessions)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *Plugin) handleDormant(ctx context.Context, params json.RawMessage) (any, error) {
+	var s sessionRef
+	if err := rpc.Decode(params, &s); err != nil {
+		return nil, err
+	}
+	terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag})
+	if err != nil || len(terms) == 0 {
+		return map[string]any{"dormant": true}, nil
+	}
+	return map[string]any{"dormant": false}, nil
+}

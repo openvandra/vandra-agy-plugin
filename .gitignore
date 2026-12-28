@@ -1,0 +1,4 @@
+/vandra-agy-plugin
+*.test
+*.out
+.DS_Store
