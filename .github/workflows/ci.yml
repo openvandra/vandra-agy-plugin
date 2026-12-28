@@ -10,7 +10,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -20,3 +20,5 @@ jobs:
       - run: go vet ./...
       - run: go test -race -v ./...
       - run: go build -o vandra-agy-plugin ./cmd/vandra-agy-plugin
+      - if: matrix.os == 'ubuntu-latest'
+        run: GOOS=darwin GOARCH=arm64 go build ./cmd/vandra-agy-plugin
