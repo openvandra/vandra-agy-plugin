@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const (
@@ -36,9 +37,10 @@ type Tool struct {
 type CallFunc func(ctx context.Context, callID, tool string, args json.RawMessage) (string, error)
 
 type sessionSlot struct {
-	token  string
-	tools  []Tool
-	invoke CallFunc
+	token   string
+	tools   []Tool
+	invoke  CallFunc
+	turnCtx context.Context
 }
 
 type brokerRequest struct {
@@ -62,14 +64,23 @@ type Broker struct {
 	socket  string
 	tempDir string
 	ln      net.Listener
+	ctx     context.Context
+	cancel  context.CancelFunc
+	sem     chan struct{}
 
 	mu       sync.RWMutex
 	sessions map[string]*sessionSlot
 	wg       sync.WaitGroup
 }
 
-// maxUnixSocketPath stays safely under macOS's 104-byte sockaddr_un.sun_path.
-const maxUnixSocketPath = 96
+const (
+	// maxUnixSocketPath stays safely under macOS's 104-byte sockaddr_un.sun_path.
+	maxUnixSocketPath = 96
+	// maxBrokerConns bounds concurrent local MCP shim connections.
+	maxBrokerConns = 32
+	// brokerReadTimeout bounds reading one JSON request line from mcp-shim.
+	brokerReadTimeout = 5 * time.Second
+)
 
 // NewBroker starts a private 0600 Unix socket broker at socketPath. If
 // socketPath exceeds the OS Unix socket path limit, a short private 0700
@@ -96,10 +107,14 @@ func NewBroker(socketPath string) (*Broker, error) {
 		return nil, err
 	}
 	_ = os.Chmod(socketPath, 0o600)
+	ctx, cancel := context.WithCancel(context.Background())
 	b := &Broker{
 		socket:   socketPath,
 		tempDir:  tempDir,
 		ln:       ln,
+		ctx:      ctx,
+		cancel:   cancel,
+		sem:      make(chan struct{}, maxBrokerConns),
 		sessions: make(map[string]*sessionSlot),
 	}
 	b.wg.Add(1)
@@ -110,8 +125,10 @@ func NewBroker(socketPath string) (*Broker, error) {
 // Socket returns the Unix socket path for VANDRA_MCP_SOCKET.
 func (b *Broker) Socket() string { return b.socket }
 
-// Close stops accepting connections and removes the socket file.
+// Close cancels in-flight callbacks, stops accepting connections, and removes
+// the socket file.
 func (b *Broker) Close() error {
+	b.cancel()
 	err := b.ln.Close()
 	b.wg.Wait()
 	_ = os.Remove(b.socket)
@@ -138,9 +155,14 @@ func (b *Broker) RegisterSession(sessionID string, tools []Tool) string {
 	return slot.token
 }
 
-// BindTurn attaches the active turn's output/call callback to sessionID and
-// returns a cleanup function that detaches it once the turn completes.
-func (b *Broker) BindTurn(sessionID string, tools []Tool, invoke CallFunc) (token string, release func()) {
+// BindTurn attaches the active turn's context and output/call callback to
+// sessionID and returns a cleanup function that detaches and cancels in-flight
+// tool callbacks once the turn completes.
+func (b *Broker) BindTurn(turnCtx context.Context, sessionID string, tools []Tool, invoke CallFunc) (token string, release func()) {
+	if turnCtx == nil {
+		turnCtx = context.Background()
+	}
+	callCtx, cancelTurn := context.WithCancel(turnCtx)
 	b.mu.Lock()
 	slot := b.sessions[sessionID]
 	if slot == nil {
@@ -153,12 +175,15 @@ func (b *Broker) BindTurn(sessionID string, tools []Tool, invoke CallFunc) (toke
 		slot.tools = append([]Tool(nil), tools...)
 	}
 	slot.invoke = invoke
+	slot.turnCtx = callCtx
 	token = slot.token
 	b.mu.Unlock()
 	return token, func() {
+		cancelTurn()
 		b.mu.Lock()
 		if cur := b.sessions[sessionID]; cur == slot {
 			cur.invoke = nil
+			cur.turnCtx = nil
 		}
 		b.mu.Unlock()
 	}
@@ -171,21 +196,32 @@ func (b *Broker) acceptLoop() {
 		if err != nil {
 			return
 		}
+		select {
+		case b.sem <- struct{}{}:
+		case <-b.ctx.Done():
+			_ = conn.Close()
+			return
+		}
 		b.wg.Add(1)
 		go func(c net.Conn) {
-			defer b.wg.Done()
-			defer func() { _ = c.Close() }()
+			defer func() {
+				<-b.sem
+				_ = c.Close()
+				b.wg.Done()
+			}()
 			b.handleConn(c)
 		}(conn)
 	}
 }
 
 func (b *Broker) handleConn(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(brokerReadTimeout))
 	scanner := bufio.NewScanner(c)
 	scanner.Buffer(make([]byte, 64<<10), 16<<20)
 	if !scanner.Scan() {
 		return
 	}
+	_ = c.SetReadDeadline(time.Time{})
 	var req brokerRequest
 	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 		writeBrokerResponse(c, brokerResponse{Error: "invalid broker request"})
@@ -195,10 +231,12 @@ func (b *Broker) handleConn(c net.Conn) {
 	slot := b.sessions[req.Session]
 	var tools []Tool
 	var invoke CallFunc
+	var turnCtx context.Context
 	authed := slot != nil && subtle.ConstantTimeCompare([]byte(slot.token), []byte(req.Token)) == 1
 	if authed {
 		tools = append([]Tool(nil), slot.tools...)
 		invoke = slot.invoke
+		turnCtx = slot.turnCtx
 	}
 	b.mu.RUnlock()
 
@@ -218,7 +256,17 @@ func (b *Broker) handleConn(c net.Conn) {
 		if len(args) == 0 {
 			args = json.RawMessage(`{}`)
 		}
-		text, err := invoke(context.Background(), req.CallID, req.Tool, args)
+		callCtx := b.ctx
+		if turnCtx != nil {
+			var stop context.CancelFunc
+			callCtx, stop = context.WithCancel(turnCtx)
+			stopAfter := context.AfterFunc(b.ctx, stop)
+			defer func() {
+				stopAfter()
+				stop()
+			}()
+		}
+		text, err := invoke(callCtx, req.CallID, req.Tool, args)
 		if err != nil {
 			writeBrokerResponse(c, brokerResponse{Error: err.Error()})
 			return

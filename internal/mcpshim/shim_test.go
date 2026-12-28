@@ -22,7 +22,7 @@ func TestBrokerAndShimRoundTripAndIsolation(t *testing.T) {
 		Description: "List sessions",
 		Schema:      json.RawMessage(`"{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}"`),
 	}}
-	token, release := broker.BindTurn("s1", tools, func(_ context.Context, _, tool string, args json.RawMessage) (string, error) {
+	token, release := broker.BindTurn(t.Context(), "s1", tools, func(_ context.Context, _, tool string, args json.RawMessage) (string, error) {
 		return tool + ":" + string(args), nil
 	})
 	defer release()
@@ -86,4 +86,47 @@ func TestBrokerAndShimRoundTripAndIsolation(t *testing.T) {
 		t.Fatalf("standalone shim returned tools: %v", standalone)
 	}
 	_ = inW2.Close()
+}
+
+func TestBrokerCancelsInFlightCallOnTurnCancel(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "mcp.sock")
+	broker, err := NewBroker(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = broker.Close() }()
+
+	turnCtx, cancelTurn := context.WithCancel(t.Context())
+	started := make(chan struct{})
+	token, release := broker.BindTurn(turnCtx, "s-cancel", []Tool{{Name: "slow_tool"}}, func(callCtx context.Context, _, _ string, _ json.RawMessage) (string, error) {
+		close(started)
+		<-callCtx.Done()
+		return "", callCtx.Err()
+	})
+	defer release()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	env := map[string]string{EnvSocket: broker.Socket(), EnvSession: "s-cancel", EnvToken: token}
+	go func() {
+		_ = RunShim(inR, outW, func(k string) string { return env[k] })
+		_ = outW.Close()
+	}()
+	sc := bufio.NewScanner(outR)
+	_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_tool","arguments":{}}}` + "\n"))
+	<-started
+	cancelTurn()
+
+	if !sc.Scan() {
+		t.Fatalf("expected error reply after turn cancel, got EOF: %v", sc.Err())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	res := resp["result"].(map[string]any)
+	if res["isError"] != true {
+		t.Fatalf("expected isError=true on canceled tool call, got %+v", res)
+	}
+	_ = inW.Close()
 }

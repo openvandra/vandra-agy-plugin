@@ -483,7 +483,7 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 
 	// Bind Vandra MCP tools callback for the lifetime of this turn.
 	if p.broker != nil {
-		_, release := p.broker.BindTurn(in.Session.ID, in.Session.Tools, func(callCtx context.Context, callID, tool string, args json.RawMessage) (string, error) {
+		_, release := p.broker.BindTurn(ctx, in.Session.ID, in.Session.Tools, func(callCtx context.Context, callID, tool string, args json.RawMessage) (string, error) {
 			var res struct {
 				Text string `json:"text"`
 			}
