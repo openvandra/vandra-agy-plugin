@@ -25,12 +25,15 @@ type ScreenState struct {
 // ApprovalDialog is an interactive permission or confirmation dialog shown on
 // AGY's screen instead of the idle input box.
 type ApprovalDialog struct {
-	Title   string
-	Detail  string
-	Options []DialogOption
+	Title         string
+	Detail        string
+	Options       []DialogOption
+	SelectedIndex int
+	IsTrustPrompt bool
 }
 
-// DialogOption is one numbered choice in an AGY approval dialog.
+// DialogOption is one choice in an AGY approval or selection dialog.
+// Number is > 0 for numbered choices ("1. Yes") and 0 for arrow-navigated choices.
 type DialogOption struct {
 	Number int
 	Label  string
@@ -115,9 +118,13 @@ func parseDialog(lines []string) *ApprovalDialog {
 		return nil
 	}
 
-	// Collect contiguous numbered options immediately above the hint.
+	// Collect contiguous options immediately above the hint.
+	// First try numbered options ("1. ..."), then fall back to arrow-navigated
+	// unnumbered options ("> Yes, I trust this folder" / "  No, exit").
 	var opts []DialogOption
 	firstOpt := hintIdx
+	selectedIdx := 0
+	numbered := false
 	for i := hintIdx - 1; i >= max(0, hintIdx-12); i-- {
 		t := strings.TrimSpace(lines[i])
 		if t == "" {
@@ -133,16 +140,69 @@ func parseDialog(lines []string) *ApprovalDialog {
 			}
 			continue
 		}
+		numbered = true
 		n, _ := strconv.Atoi(m[1])
 		opts = append(opts, DialogOption{Number: n, Label: strings.TrimSpace(m[2])})
 		firstOpt = i
 	}
+	if !numbered {
+		opts = nil
+		firstOpt = hintIdx
+		sawPointer := false
+		var rawBlock []string
+		for i := hintIdx - 1; i >= max(0, hintIdx-8); i-- {
+			t := strings.TrimSpace(lines[i])
+			if t == "" {
+				if len(rawBlock) > 0 {
+					break
+				}
+				continue
+			}
+			if reRule.MatchString(t) {
+				break
+			}
+			isPointer := strings.HasPrefix(t, ">") || strings.HasPrefix(t, "›") || strings.HasPrefix(t, "❯")
+			isIndented := len(lines[i]) > 0 && (lines[i][0] == ' ' || lines[i][0] == '\t')
+			if !isPointer && !isIndented {
+				if len(rawBlock) > 0 {
+					break
+				}
+				continue
+			}
+			rawBlock = append(rawBlock, lines[i])
+			firstOpt = i
+		}
+		for _, ln := range rawBlock {
+			tr := strings.TrimSpace(ln)
+			if strings.HasPrefix(tr, ">") || strings.HasPrefix(tr, "›") || strings.HasPrefix(tr, "❯") {
+				sawPointer = true
+			}
+		}
+		if sawPointer && len(rawBlock) >= 2 {
+			// Reverse to top-to-bottom order.
+			for i, j := 0, len(rawBlock)-1; i < j; i, j = i+1, j-1 {
+				rawBlock[i], rawBlock[j] = rawBlock[j], rawBlock[i]
+			}
+			for idx, ln := range rawBlock {
+				tr := strings.TrimSpace(ln)
+				for _, pfx := range []string{">", "›", "❯"} {
+					if rest, ok := strings.CutPrefix(tr, pfx); ok {
+						selectedIdx = idx
+						tr = strings.TrimSpace(rest)
+						break
+					}
+				}
+				opts = append(opts, DialogOption{Label: tr})
+			}
+		}
+	} else {
+		// Reverse numbered options to ascending order.
+		for i, j := 0, len(opts)-1; i < j; i, j = i+1, j-1 {
+			opts[i], opts[j] = opts[j], opts[i]
+		}
+	}
 	if len(opts) < 2 {
 		return nil
-	}
-	// Reverse to ascending order.
-	for i, j := 0, len(opts)-1; i < j; i, j = i+1, j-1 {
-		opts[i], opts[j] = opts[j], opts[i]
 	}
 
 	// Extract title line right above the options and detail block above that.
@@ -163,9 +223,15 @@ func parseDialog(lines []string) *ApprovalDialog {
 			detail = append(detail, t)
 		}
 	}
+	detailText := strings.Join(detail, "\n")
+	lowerAll := strings.ToLower(title + "\n" + detailText)
+	isTrust := strings.Contains(lowerAll, "do you trust the contents of this project") ||
+		(strings.Contains(lowerAll, "trust") && strings.Contains(strings.ToLower(opts[0].Label), "trust this folder"))
 	return &ApprovalDialog{
-		Title:   title,
-		Detail:  strings.Join(detail, "\n"),
-		Options: opts,
+		Title:         title,
+		Detail:        detailText,
+		Options:       opts,
+		SelectedIndex: selectedIdx,
+		IsTrustPrompt: isTrust,
 	}
 }

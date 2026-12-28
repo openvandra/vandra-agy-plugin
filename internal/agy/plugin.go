@@ -439,15 +439,35 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 		defer release()
 	}
 
-	// Wait briefly for AGY TUI to reach its initial prompt if freshly started.
-	waitReady := time.NewTimer(10 * time.Second)
+	// Wait for AGY TUI to reach its initial prompt if freshly started.
+	// Automatically accept AGY's first-run workspace trust prompt for the
+	// directory the user opened in Vandra, and bridge any other dialog.
+	waitReady := time.NewTimer(20 * time.Second)
 	defer waitReady.Stop()
-	readyTick := time.NewTicker(150 * time.Millisecond)
+	readyTick := time.NewTicker(200 * time.Millisecond)
 	defer readyTick.Stop()
+	trustSent := false
+	readyDialogSig := ""
 readyLoop:
 	for {
+		termInfo, gerr := p.herdr.Get(ctx, st.termAddr)
+		blocked := gerr == nil && termInfo.Status != nil && termInfo.Status.State == "blocked"
 		if screen, err := p.herdr.Read(ctx, st.termAddr, 0); err == nil {
-			if AnalyzeScreen(screen).Idle {
+			ss := AnalyzeScreen(screen)
+			if ss.Dialog != nil {
+				if ss.Dialog.IsTrustPrompt && !trustSent {
+					trustSent = true
+					_ = p.herdr.Keys(ctx, st.termAddr, "enter")
+				} else if !ss.Dialog.IsTrustPrompt {
+					sig := ss.Dialog.Title + "|" + strconv.Itoa(len(ss.Dialog.Options))
+					if sig != readyDialogSig {
+						readyDialogSig = sig
+						if err := p.askDialog(ctx, in.Out, st.termAddr, ss.Dialog); err != nil {
+							return err
+						}
+					}
+				}
+			} else if ss.Idle && !blocked {
 				break readyLoop
 			}
 		}
@@ -572,7 +592,11 @@ readyLoop:
 			continue
 		}
 		ss := AnalyzeScreen(screen)
-		if ss.Busy {
+		statusState := ""
+		if termInfo.Status != nil {
+			statusState = termInfo.Status.State
+		}
+		if ss.Busy || statusState == "working" {
 			sawBusy = true
 			idlePolls = 0
 			idleSince = time.Time{}
@@ -582,6 +606,10 @@ readyLoop:
 		if ss.Dialog != nil {
 			idlePolls = 0
 			idleSince = time.Time{}
+			if ss.Dialog.IsTrustPrompt {
+				_ = p.herdr.Keys(ctx, st.termAddr, "enter")
+				continue
+			}
 			sig := ss.Dialog.Title + "|" + strconv.Itoa(len(ss.Dialog.Options))
 			if sig != lastDialogSig {
 				lastDialogSig = sig
@@ -591,7 +619,8 @@ readyLoop:
 			}
 			continue
 		}
-		if ss.Idle {
+		isIdle := ss.Idle || statusState == "idle" || statusState == "done"
+		if isIdle && statusState != "blocked" {
 			idlePolls++
 			if idleSince.IsZero() {
 				idleSince = time.Now()
@@ -612,9 +641,13 @@ readyLoop:
 
 func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
 	opts := make([]map[string]any, 0, len(dlg.Options))
-	for _, o := range dlg.Options {
+	for i, o := range dlg.Options {
+		id := strconv.Itoa(i)
+		if o.Number > 0 {
+			id = strconv.Itoa(o.Number)
+		}
 		opts = append(opts, map[string]any{
-			"id":    strconv.Itoa(o.Number),
+			"id":    id,
 			"label": o.Label,
 		})
 	}
@@ -638,6 +671,22 @@ func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *Appro
 	}
 	if ans.Option == "" {
 		return p.herdr.Keys(ctx, termAddr, "esc")
+	}
+	for i, o := range dlg.Options {
+		if o.Number > 0 && strconv.Itoa(o.Number) == ans.Option {
+			return p.herdr.Keys(ctx, termAddr, ans.Option, "enter")
+		}
+		if o.Number == 0 && strconv.Itoa(i) == ans.Option {
+			var keys []string
+			for d := dlg.SelectedIndex; d < i; d++ {
+				keys = append(keys, "down")
+			}
+			for d := i; d < dlg.SelectedIndex; d++ {
+				keys = append(keys, "up")
+			}
+			keys = append(keys, "enter")
+			return p.herdr.Keys(ctx, termAddr, keys...)
+		}
 	}
 	return p.herdr.Keys(ctx, termAddr, ans.Option, "enter")
 }

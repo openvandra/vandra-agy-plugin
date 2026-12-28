@@ -101,6 +101,20 @@ func TestAnalyzeScreenStatesAndApprovalDialog(t *testing.T) {
 	if s.Dialog == nil || s.Dialog.Title != "Allow creation of this file?" || len(s.Dialog.Options) != 3 {
 		t.Fatalf("dialog = %+v", s.Dialog)
 	}
+
+	trust := strings.Join([]string{
+		"Accessing workspace:",
+		"/tmp/project",
+		"Do you trust the contents of this project?",
+		"Antigravity CLI requires permission to read, edit, and execute files here.",
+		"> Yes, I trust this folder",
+		"  No, exit",
+		"↑/↓ Navigate · enter Confirm",
+	}, "\n")
+	ts := AnalyzeScreen(trust)
+	if ts.Dialog == nil || !ts.Dialog.IsTrustPrompt || len(ts.Dialog.Options) != 2 || ts.Dialog.SelectedIndex != 0 {
+		t.Fatalf("trust dialog = %+v", ts.Dialog)
+	}
 }
 
 func TestPluginTerminalStreamEndToEnd(t *testing.T) {
