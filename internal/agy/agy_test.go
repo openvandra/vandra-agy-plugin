@@ -115,6 +115,24 @@ func TestAnalyzeScreenStatesAndApprovalDialog(t *testing.T) {
 	if ts.Dialog == nil || !ts.Dialog.IsTrustPrompt || len(ts.Dialog.Options) != 2 || ts.Dialog.SelectedIndex != 0 {
 		t.Fatalf("trust dialog = %+v", ts.Dialog)
 	}
+
+	kinds := classifyDialogOptions(s.Dialog.Options)
+	if kinds[0] != "OPTION_KIND_ALLOW_ONCE" || kinds[1] != "" || kinds[2] != "OPTION_KIND_REJECT" {
+		t.Fatalf("option kinds = %v, want [ALLOW_ONCE '' REJECT]", kinds)
+	}
+
+	argvBypass := strings.Join(buildAgyArgv("agy", "/tmp/a.log", sessionRef{Permission: "bypass", Model: "gemini-4-neon", Effort: "high"}), " ")
+	if !strings.Contains(argvBypass, "--dangerously-skip-permissions") || strings.Contains(argvBypass, "--mode ") {
+		t.Fatalf("bypass argv = %q", argvBypass)
+	}
+	argvDefault := strings.Join(buildAgyArgv("agy", "/tmp/a.log", sessionRef{Permission: "default"}), " ")
+	if strings.Contains(argvDefault, "--mode ") || strings.Contains(argvDefault, "--dangerously-skip-permissions") {
+		t.Fatalf("default argv = %q", argvDefault)
+	}
+	argvPlan := strings.Join(buildAgyArgv("agy", "/tmp/a.log", sessionRef{Permission: "plan"}), " ")
+	if !strings.Contains(argvPlan, "--mode plan") {
+		t.Fatalf("plan argv = %q", argvPlan)
+	}
 }
 
 func TestPluginTerminalStreamEndToEnd(t *testing.T) {

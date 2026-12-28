@@ -245,6 +245,18 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 		},
 		"permissions": []map[string]any{
 			{
+				"id":          "plan",
+				"label":       "Plan",
+				"description": "Plan changes before executing edits or commands",
+				"risk":        "PERMISSION_RISK_READ_ONLY",
+			},
+			{
+				"id":          "default",
+				"label":       "Ask",
+				"description": "Ask before editing files or running commands",
+				"risk":        "PERMISSION_RISK_ASK",
+			},
+			{
 				"id":          "accept-edits",
 				"label":       "Accept edits",
 				"description": "Auto-approve file edits and ask for shell commands",
@@ -252,15 +264,15 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 				"default":     true,
 			},
 			{
-				"id":          "plan",
-				"label":       "Plan",
-				"description": "Plan changes before executing edits or commands",
-				"risk":        "PERMISSION_RISK_READ_ONLY",
-			},
-			{
 				"id":          "auto",
 				"label":       "Auto",
-				"description": "Auto-approve actions within workspace",
+				"description": "Auto-approve edits and safe commands within workspace",
+				"risk":        "PERMISSION_RISK_AUTO_EDIT",
+			},
+			{
+				"id":          "bypass",
+				"label":       "Full access",
+				"description": "Skip AGY permission prompts (--dangerously-skip-permissions). Choose Dangerous to auto-approve remaining prompts",
 				"risk":        "PERMISSION_RISK_FULL",
 			},
 		},
@@ -321,21 +333,11 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 	}
 
 	logPath := filepath.Join(p.dir, "logs", s.ID+".log")
-	argv := []string{p.program, "--no-server", "--log-file", logPath}
 	mode := s.Permission
 	if mode == "" {
 		mode = "accept-edits"
 	}
-	argv = append(argv, "--mode", mode)
-	if s.Model != "" {
-		argv = append(argv, "--model", s.Model)
-	}
-	if s.Effort != "" {
-		argv = append(argv, "--effort", s.Effort)
-	}
-	if s.Native != "" {
-		argv = append(argv, "--conversation", s.Native)
-	}
+	argv := buildAgyArgv(p.program, logPath, s)
 
 	env := map[string]string{}
 	for _, k := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR"} {
@@ -489,6 +491,11 @@ readyLoop:
 		_ = p.herdr.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
 		st.effort = in.Session.Effort
 	}
+	if in.Session.Permission != "" && in.Session.Permission != st.permission {
+		_ = p.applyLivePermission(ctx, st.termAddr, in.Session.Permission)
+		st.permission = in.Session.Permission
+	}
+	_ = p.conn.Call(ctx, "output/applied", map[string]any{"out": in.Out}, nil)
 
 	// Record baseline transcript offset before sending prompt.
 	nativeID := st.native
@@ -640,16 +647,21 @@ readyLoop:
 }
 
 func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
+	kinds := classifyDialogOptions(dlg.Options)
 	opts := make([]map[string]any, 0, len(dlg.Options))
 	for i, o := range dlg.Options {
 		id := strconv.Itoa(i)
 		if o.Number > 0 {
 			id = strconv.Itoa(o.Number)
 		}
-		opts = append(opts, map[string]any{
+		entry := map[string]any{
 			"id":    id,
 			"label": o.Label,
-		})
+		}
+		if kinds[i] != "" {
+			entry["kind"] = kinds[i]
+		}
+		opts = append(opts, entry)
 	}
 	var ans struct {
 		Option string `json:"option"`
@@ -884,7 +896,73 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 	if st == nil || st.termAddr == "" || s.Permission == "" {
 		return nil
 	}
-	return p.herdr.Send(ctx, st.termAddr, "/mode "+s.Permission)
+	return p.applyLivePermission(ctx, st.termAddr, s.Permission)
+}
+
+func (p *Plugin) applyLivePermission(ctx context.Context, termAddr, perm string) error {
+	switch perm {
+	case "plan", "accept-edits", "auto":
+		return p.herdr.Send(ctx, termAddr, "/mode "+perm)
+	case "bypass":
+		// --dangerously-skip-permissions is launch-time only; move AGY to auto
+		// mid-session while Vandra's Dangerous auto-approves remaining prompts.
+		return p.herdr.Send(ctx, termAddr, "/mode auto")
+	default:
+		return nil
+	}
+}
+
+func buildAgyArgv(program, logPath string, s sessionRef) []string {
+	argv := []string{program, "--no-server", "--log-file", logPath}
+	switch s.Permission {
+	case "bypass":
+		argv = append(argv, "--dangerously-skip-permissions")
+	case "default":
+		// Omit --mode so AGY runs in its default ask mode.
+	case "plan", "accept-edits", "auto":
+		argv = append(argv, "--mode", s.Permission)
+	default:
+		argv = append(argv, "--mode", "accept-edits")
+	}
+	if s.Model != "" {
+		argv = append(argv, "--model", s.Model)
+	}
+	if s.Effort != "" {
+		argv = append(argv, "--effort", s.Effort)
+	}
+	if s.Native != "" {
+		argv = append(argv, "--conversation", s.Native)
+	}
+	return argv
+}
+
+func classifyDialogOptions(options []DialogOption) []string {
+	kinds := make([]string, len(options))
+	hasAllowOnce := false
+	for i, o := range options {
+		lower := strings.ToLower(strings.TrimSpace(o.Label))
+		switch {
+		case strings.HasPrefix(lower, "no") || strings.HasPrefix(lower, "deny") ||
+			strings.HasPrefix(lower, "reject") || strings.HasPrefix(lower, "cancel") ||
+			strings.HasPrefix(lower, "decline") || strings.HasPrefix(lower, "abort"):
+			kinds[i] = "OPTION_KIND_REJECT"
+		case strings.HasPrefix(lower, "yes") || strings.HasPrefix(lower, "allow") ||
+			strings.HasPrefix(lower, "approve") || strings.HasPrefix(lower, "accept") ||
+			strings.HasPrefix(lower, "confirm") || strings.HasPrefix(lower, "run") ||
+			strings.HasPrefix(lower, "continue"):
+			if !hasAllowOnce && !strings.Contains(lower, "always") && !strings.Contains(lower, "never ask") {
+				kinds[i] = "OPTION_KIND_ALLOW_ONCE"
+				hasAllowOnce = true
+			}
+		}
+	}
+	if !hasAllowOnce && len(options) > 0 {
+		lower := strings.ToLower(strings.TrimSpace(options[0].Label))
+		if strings.HasPrefix(lower, "yes") || strings.HasPrefix(lower, "allow") || strings.HasPrefix(lower, "approve") {
+			kinds[0] = "OPTION_KIND_ALLOW_ONCE"
+		}
+	}
+	return kinds
 }
 
 func (p *Plugin) handleProcesses(ctx context.Context) (any, error) {
