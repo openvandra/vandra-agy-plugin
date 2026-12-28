@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -748,13 +750,19 @@ type PastSession struct {
 	UpdatedMs int64  `json:"updatedMs,omitempty"`
 }
 
-// ListHistory scans AGY's brain directory for recent conversations, newest first.
+// ListHistory reads recent top-level AGY conversations from
+// conversation_summaries.db (filtering out subagent conversations and including
+// workspace CWD, matching Alma's AgyPastSessions), falling back to scanning the
+// brain directory if sqlite3 or the database is unavailable.
 func ListHistory(appDataDir string, limit int) []PastSession {
 	if appDataDir == "" {
 		return nil
 	}
 	if limit <= 0 {
 		limit = 50
+	}
+	if fromDB := listHistoryFromDB(appDataDir, limit); len(fromDB) > 0 {
+		return fromDB
 	}
 	brain := filepath.Join(appDataDir, "brain")
 	entries, err := os.ReadDir(brain)
@@ -790,6 +798,78 @@ func ListHistory(appDataDir string, limit int) []PastSession {
 		})
 	}
 	return out
+}
+
+func listHistoryFromDB(appDataDir string, limit int) []PastSession {
+	dbPath := filepath.Join(appDataDir, "conversation_summaries.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil
+	}
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return nil
+	}
+	query := fmt.Sprintf(
+		`SELECT conversation_id, title, preview, workspace_uris, CAST((julianday(last_modified_time) - 2440587.5) * 86400000 AS INTEGER) AS updated_ms FROM conversation_summaries WHERE parent_conversation_id = '' AND nesting_depth = 0 AND step_count > 0 ORDER BY updated_ms DESC LIMIT %d;`,
+		limit,
+	)
+	outBytes, err := exec.Command(sqliteBin, "-readonly", "-json", dbPath, query).Output()
+	if err != nil || len(bytes.TrimSpace(outBytes)) == 0 {
+		return nil
+	}
+	var rows []struct {
+		ConversationID string `json:"conversation_id"`
+		Title          string `json:"title"`
+		Preview        string `json:"preview"`
+		WorkspaceURIs  string `json:"workspace_uris"`
+		UpdatedMs      int64  `json:"updated_ms"`
+	}
+	if json.Unmarshal(outBytes, &rows) != nil {
+		return nil
+	}
+	out := make([]PastSession, 0, len(rows))
+	for _, r := range rows {
+		if r.ConversationID == "" {
+			continue
+		}
+		title := strings.TrimSpace(r.Title)
+		if title == "" {
+			title = strings.TrimSpace(r.Preview)
+		}
+		if i := strings.IndexByte(title, '\n'); i >= 0 {
+			title = strings.TrimSpace(title[:i])
+		}
+		if len(title) > 120 {
+			title, _ = truncateString(title, 120)
+			title += "…"
+		}
+		out = append(out, PastSession{
+			Native:    r.ConversationID,
+			Cwd:       firstWorkspacePath(r.WorkspaceURIs),
+			Title:     title,
+			UpdatedMs: r.UpdatedMs,
+		})
+	}
+	return out
+}
+
+func firstWorkspacePath(rawURIs string) string {
+	var uris []string
+	if json.Unmarshal([]byte(rawURIs), &uris) != nil {
+		return ""
+	}
+	for _, raw := range uris {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "file" || u.Path == "" {
+			continue
+		}
+		p := u.Path
+		if len(p) > 2 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		return filepath.Clean(filepath.FromSlash(p))
+	}
+	return ""
 }
 
 func firstUserTitle(path string) string {

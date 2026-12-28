@@ -241,6 +241,34 @@ func SlashCommands() []Command {
 		{Name: "learn", Description: "Persist a rule or skill for future tasks"},
 		{Name: "schedule", Description: "Schedule a timer or recurring cron"},
 		{Name: "browser", Description: "Browse or interact with web pages"},
+		{Name: "skills", Description: "Show available skills"},
+		{Name: "usage", Description: "Show current quota usage"},
+		{Name: "context", Description: "Inspect conversation context usage"},
+		{Name: "mcp", Description: "Show connected MCP servers"},
 		{Name: "clear", Description: "Clear the conversation screen"},
 	}
+}
+
+var localAgyCommands = map[string]bool{
+	"skills":  true,
+	"usage":   true,
+	"context": true,
+	"mcp":     true,
+	"status":  true,
+	"help":    true,
+	"memory":  true,
+}
+
+// IsLocalCommand reports whether text invokes an AGY local TUI command that
+// renders a panel under the input box instead of writing to transcript.jsonl.
+func IsLocalCommand(text string) bool {
+	s := strings.TrimSpace(text)
+	if !strings.HasPrefix(s, "/") {
+		return false
+	}
+	fields := strings.Fields(s[1:])
+	if len(fields) == 0 {
+		return false
+	}
+	return localAgyCommands[strings.ToLower(fields[0])]
 }

@@ -441,7 +441,7 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 		defer release()
 	}
 
-	// Wait for AGY TUI to reach its initial prompt if freshly started.
+	// Wait for AGY TUI to reach its initial input box if freshly started.
 	// Automatically accept AGY's first-run workspace trust prompt for the
 	// directory the user opened in Vandra, and bridge any other dialog.
 	waitReady := time.NewTimer(20 * time.Second)
@@ -461,7 +461,7 @@ readyLoop:
 					trustSent = true
 					_ = p.herdr.Keys(ctx, st.termAddr, "enter")
 				} else if !ss.Dialog.IsTrustPrompt {
-					sig := ss.Dialog.Title + "|" + strconv.Itoa(len(ss.Dialog.Options))
+					sig := ss.Dialog.Signature()
 					if sig != readyDialogSig {
 						readyDialogSig = sig
 						if err := p.askDialog(ctx, in.Out, st.termAddr, ss.Dialog); err != nil {
@@ -469,7 +469,7 @@ readyLoop:
 						}
 					}
 				}
-			} else if ss.Idle && !blocked {
+			} else if (ss.InputBox || ss.Idle) && !blocked {
 				break readyLoop
 			}
 		}
@@ -482,7 +482,9 @@ readyLoop:
 		}
 	}
 
-	// Apply mid-session model / effort / permission changes if changed since launch.
+	// Apply mid-session model / effort changes, and ensure AGY's live mode
+	// matches the requested Vandra permission (AGY switches modes via shift+tab,
+	// and defaults to "auto" on startup when --mode is omitted).
 	if in.Session.Model != "" && in.Session.Model != st.model {
 		_ = p.herdr.Send(ctx, st.termAddr, "/model "+in.Session.Model)
 		st.model = in.Session.Model
@@ -491,7 +493,14 @@ readyLoop:
 		_ = p.herdr.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
 		st.effort = in.Session.Effort
 	}
-	if in.Session.Permission != "" && in.Session.Permission != st.permission {
+	wantPerm := in.Session.Permission
+	if wantPerm == "" {
+		wantPerm = st.permission
+	}
+	if wantPerm != "" && wantPerm != "bypass" {
+		_ = p.applyLivePermission(ctx, st.termAddr, wantPerm)
+		st.permission = wantPerm
+	} else if in.Session.Permission != "" && in.Session.Permission != st.permission {
 		_ = p.applyLivePermission(ctx, st.termAddr, in.Session.Permission)
 		st.permission = in.Session.Permission
 	}
@@ -521,6 +530,53 @@ readyLoop:
 	}
 	if err := p.herdr.Send(ctx, st.termAddr, promptText); err != nil {
 		return err
+	}
+
+	// Local AGY slash commands (/skills, /usage, /context, etc.) draw a panel
+	// under AGY's input box without writing to transcript.jsonl. Capture and
+	// emit the panel text back into Vandra's conversation timeline.
+	if IsLocalCommand(promptText) {
+		panelDeadline := time.NewTimer(4 * time.Second)
+		defer panelDeadline.Stop()
+		panelTick := time.NewTicker(250 * time.Millisecond)
+		defer panelTick.Stop()
+		lastPanel := ""
+		stable := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-panelDeadline.C:
+				if lastPanel != "" {
+					p.emitPanelItem(ctx, in.Out, lastPanel)
+				}
+				return nil
+			case <-panelTick.C:
+			}
+			screen, err := p.herdr.Read(ctx, st.termAddr, 0)
+			if err != nil {
+				continue
+			}
+			ss := AnalyzeScreen(screen)
+			if ss.Dialog != nil {
+				if err := p.askDialog(ctx, in.Out, st.termAddr, ss.Dialog); err != nil {
+					return err
+				}
+				return nil
+			}
+			if ss.Panel != "" {
+				if ss.Panel == lastPanel {
+					stable++
+					if stable >= 2 {
+						p.emitPanelItem(ctx, in.Out, lastPanel)
+						return nil
+					}
+				} else {
+					lastPanel = ss.Panel
+					stable = 0
+				}
+			}
+		}
 	}
 
 	bound := in.Session.Native != ""
@@ -617,7 +673,7 @@ readyLoop:
 				_ = p.herdr.Keys(ctx, st.termAddr, "enter")
 				continue
 			}
-			sig := ss.Dialog.Title + "|" + strconv.Itoa(len(ss.Dialog.Options))
+			sig := ss.Dialog.Signature()
 			if sig != lastDialogSig {
 				lastDialogSig = sig
 				if err := p.askDialog(ctx, in.Out, st.termAddr, ss.Dialog); err != nil {
@@ -646,9 +702,137 @@ readyLoop:
 	}
 }
 
+func (p *Plugin) emitPanelItem(ctx context.Context, out, panel string) {
+	text := "```\n" + panel + "\n```"
+	it := rpc.Item{
+		ID:        fmt.Sprintf("agy:panel:%d", time.Now().UnixNano()),
+		AtMs:      time.Now().UnixMilli(),
+		AgentText: &text,
+	}
+	_ = p.conn.Call(ctx, "output/live", map[string]any{
+		"out":  out,
+		"item": it.LiveJSON(),
+	}, nil)
+}
+
 func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
+	if dlg.IsQuestion {
+		return p.askQuestionDialog(ctx, out, termAddr, dlg)
+	}
+	return p.askPermissionDialog(ctx, out, termAddr, dlg)
+}
+
+func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
+	qText := dlg.Title
+	if m := reQuestionHeader.FindStringSubmatch(qText); m != nil && strings.TrimSpace(m[2]) != "" {
+		qText = strings.TrimSpace(m[2])
+	}
+	choices := make([]map[string]any, 0, len(dlg.Options))
+	for i, o := range dlg.Options {
+		if dlg.HasWriteIn && i == dlg.WriteInIndex {
+			continue
+		}
+		c := map[string]any{"label": o.Label}
+		if o.Detail != "" {
+			c["description"] = o.Detail
+		}
+		choices = append(choices, c)
+	}
+	qObj := map[string]any{
+		"id":       "q0",
+		"text":     qText,
+		"choices":  choices,
+		"multiple": dlg.SpaceToggles,
+		"other":    dlg.HasWriteIn,
+	}
+	if dlg.Header != "" {
+		qObj["header"] = dlg.Header
+	}
+	var ans struct {
+		Answers []struct {
+			QuestionID string   `json:"questionId"`
+			Choices    []string `json:"choices"`
+			Text       string   `json:"text"`
+		} `json:"answers"`
+	}
+	err := p.conn.Call(ctx, "output/ask", map[string]any{
+		"out": out,
+		"request": map[string]any{
+			"id": fmt.Sprintf("ask-%d", time.Now().UnixNano()),
+			"questions": map[string]any{
+				"questions": []map[string]any{qObj},
+			},
+		},
+	}, &ans)
+	if err != nil {
+		return err
+	}
+	if len(ans.Answers) == 0 {
+		return p.herdr.Keys(ctx, termAddr, "esc")
+	}
+	a := ans.Answers[0]
+	cursor := dlg.SelectedIndex
+	if cursor < 0 {
+		cursor = 0
+	}
+	if strings.TrimSpace(a.Text) != "" && dlg.HasWriteIn {
+		keys := append(MoveKeys(dlg.WriteInIndex-cursor), "enter")
+		if err := p.herdr.Keys(ctx, termAddr, keys...); err != nil {
+			return err
+		}
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		return p.herdr.SendForce(ctx, termAddr, a.Text)
+	}
+	if dlg.SpaceToggles {
+		for _, chosen := range a.Choices {
+			idx := findOptionByLabel(dlg.Options, chosen)
+			if idx < 0 {
+				continue
+			}
+			keys := append(MoveKeys(idx-cursor), "space")
+			if err := p.herdr.Keys(ctx, termAddr, keys...); err != nil {
+				return err
+			}
+			cursor = idx
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}
+		return p.herdr.Keys(ctx, termAddr, "enter")
+	}
+	if len(a.Choices) > 0 {
+		if idx := findOptionByLabel(dlg.Options, a.Choices[0]); idx >= 0 {
+			keys := append(MoveKeys(idx-cursor), "enter")
+			return p.herdr.Keys(ctx, termAddr, keys...)
+		}
+	}
+	return p.herdr.Keys(ctx, termAddr, "esc")
+}
+
+func findOptionByLabel(opts []DialogOption, label string) int {
+	for i, o := range opts {
+		if o.Label == label {
+			return i
+		}
+	}
+	for i, o := range opts {
+		if strings.EqualFold(strings.TrimSpace(o.Label), strings.TrimSpace(label)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *Plugin) askPermissionDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog) error {
 	kinds := classifyDialogOptions(dlg.Options)
 	opts := make([]map[string]any, 0, len(dlg.Options))
+	var detailExtra []string
 	for i, o := range dlg.Options {
 		id := strconv.Itoa(i)
 		if o.Number > 0 {
@@ -662,6 +846,20 @@ func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *Appro
 			entry["kind"] = kinds[i]
 		}
 		opts = append(opts, entry)
+		if o.Detail != "" {
+			detailExtra = append(detailExtra, fmt.Sprintf("- **%s**: %s", o.Label, o.Detail))
+		}
+	}
+	tool := dlg.Header
+	if tool == "" {
+		tool = "agy"
+	}
+	detail := dlg.Detail
+	if len(detailExtra) > 0 {
+		if detail != "" {
+			detail += "\n\n"
+		}
+		detail += strings.Join(detailExtra, "\n")
 	}
 	var ans struct {
 		Option string `json:"option"`
@@ -671,9 +869,9 @@ func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *Appro
 		"request": map[string]any{
 			"id": fmt.Sprintf("ask-%d", time.Now().UnixNano()),
 			"permission": map[string]any{
-				"tool":    "agy",
+				"tool":    tool,
 				"title":   dlg.Title,
-				"detail":  dlg.Detail,
+				"detail":  detail,
 				"options": opts,
 			},
 		},
@@ -684,23 +882,49 @@ func (p *Plugin) askDialog(ctx context.Context, out, termAddr string, dlg *Appro
 	if ans.Option == "" {
 		return p.herdr.Keys(ctx, termAddr, "esc")
 	}
+	chosenIdx := -1
 	for i, o := range dlg.Options {
-		if o.Number > 0 && strconv.Itoa(o.Number) == ans.Option {
-			return p.herdr.Keys(ctx, termAddr, ans.Option, "enter")
+		id := strconv.Itoa(i)
+		if o.Number > 0 {
+			id = strconv.Itoa(o.Number)
 		}
-		if o.Number == 0 && strconv.Itoa(i) == ans.Option {
-			var keys []string
-			for d := dlg.SelectedIndex; d < i; d++ {
-				keys = append(keys, "down")
-			}
-			for d := i; d < dlg.SelectedIndex; d++ {
-				keys = append(keys, "up")
-			}
-			keys = append(keys, "enter")
-			return p.herdr.Keys(ctx, termAddr, keys...)
+		if id == ans.Option {
+			chosenIdx = i
+			break
 		}
 	}
-	return p.herdr.Keys(ctx, termAddr, ans.Option, "enter")
+	if chosenIdx < 0 {
+		return p.herdr.Keys(ctx, termAddr, "esc")
+	}
+	opt := dlg.Options[chosenIdx]
+	// Explicit multi-step key sequences (e.g. AGY subagent approval panel:
+	// ctrl+k to approve, alt+j -> 2 -> esc to deny).
+	if len(opt.Keys) > 0 {
+		for stepIdx, group := range opt.Keys {
+			if err := p.herdr.Keys(ctx, termAddr, group...); err != nil {
+				return err
+			}
+			if stepIdx+1 < len(opt.Keys) {
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-ctx.Done():
+					return context.Cause(ctx)
+				}
+			}
+		}
+		return nil
+	}
+	// Cursor-safe navigation: move from the observed cursor row to the chosen
+	// row and press Enter (never send digit+Enter, which risks confirming row 0
+	// if the dialog ignores number shortcuts).
+	if dlg.SelectedIndex >= 0 {
+		keys := append(MoveKeys(chosenIdx-dlg.SelectedIndex), "enter")
+		return p.herdr.Keys(ctx, termAddr, keys...)
+	}
+	if opt.Number > 0 {
+		return p.herdr.Keys(ctx, termAddr, strconv.Itoa(opt.Number))
+	}
+	return p.herdr.Keys(ctx, termAddr, "enter")
 }
 
 func (p *Plugin) handleTranscript(params json.RawMessage) (any, error) {
@@ -901,16 +1125,47 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 }
 
 func (p *Plugin) applyLivePermission(ctx context.Context, termAddr, perm string) error {
-	switch perm {
-	case "plan", "accept-edits", "auto":
-		return p.herdr.Send(ctx, termAddr, "/mode "+perm)
-	case "bypass":
-		// --dangerously-skip-permissions is launch-time only; move AGY to auto
+	target := perm
+	if target == "bypass" {
+		// --dangerously-skip-permissions is launch-time only; cycle AGY to auto
 		// mid-session while Vandra's Dangerous auto-approves remaining prompts.
-		return p.herdr.Send(ctx, termAddr, "/mode auto")
+		target = "auto"
+	}
+	switch target {
+	case "plan", "default", "accept-edits", "auto":
 	default:
 		return nil
 	}
+	// AGY 1.6+ cycles execution modes with shift+tab (auto -> plan -> default ->
+	// accept-edits -> auto) and has no /mode slash command.
+	for step := 0; step < 5; step++ {
+		screen, err := p.herdr.Read(ctx, termAddr, 0)
+		if err != nil {
+			return err
+		}
+		cur := ParseCurrentMode(screen)
+		if cur == target {
+			return nil
+		}
+		if cur == "" && step == 0 {
+			// Screen not ready yet (e.g., dialog or startup); wait briefly once.
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+			continue
+		}
+		if err := p.herdr.Keys(ctx, termAddr, "shift+tab"); err != nil {
+			return err
+		}
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	return nil
 }
 
 func buildAgyArgv(program, logPath string, s sessionRef) []string {
@@ -943,9 +1198,10 @@ func classifyDialogOptions(options []DialogOption) []string {
 	for i, o := range options {
 		lower := strings.ToLower(strings.TrimSpace(o.Label))
 		switch {
-		case strings.HasPrefix(lower, "no") || strings.HasPrefix(lower, "deny") ||
-			strings.HasPrefix(lower, "reject") || strings.HasPrefix(lower, "cancel") ||
-			strings.HasPrefix(lower, "decline") || strings.HasPrefix(lower, "abort"):
+		case strings.HasPrefix(lower, "no") || strings.HasPrefix(lower, "not now") ||
+			strings.HasPrefix(lower, "deny") || strings.HasPrefix(lower, "reject") ||
+			strings.HasPrefix(lower, "cancel") || strings.HasPrefix(lower, "decline") ||
+			strings.HasPrefix(lower, "abort"):
 			kinds[i] = "OPTION_KIND_REJECT"
 		case strings.HasPrefix(lower, "yes") || strings.HasPrefix(lower, "allow") ||
 			strings.HasPrefix(lower, "approve") || strings.HasPrefix(lower, "accept") ||

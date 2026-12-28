@@ -435,6 +435,12 @@ func (c *Client) Send(ctx context.Context, terminal, text string) error {
 	return c.Call(ctx, "terminal.send", map[string]any{"terminal": terminal, "text": text}, nil)
 }
 
+// SendForce pastes text and presses Enter even when the agent reports blocked
+// (e.g., answering a Write-in free-text dialog prompt).
+func (c *Client) SendForce(ctx context.Context, terminal, text string) error {
+	return c.Call(ctx, "terminal.send", map[string]any{"terminal": terminal, "text": text, "force": true}, nil)
+}
+
 // Keys presses named keys (e.g. "enter", "esc", "up", "down", "ctrl+c").
 func (c *Client) Keys(ctx context.Context, terminal string, keys ...string) error {
 	return c.Call(ctx, "terminal.keys", map[string]any{"terminal": terminal, "keys": keys}, nil)
