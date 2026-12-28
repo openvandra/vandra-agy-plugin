@@ -77,6 +77,100 @@ func TestTranscriptProjectionAndFullStepFallback(t *testing.T) {
 	if got[2].Items[0].ToolResult == nil || got[2].Items[0].ToolResult.Output != "full output here" {
 		t.Fatalf("full fallback item = %+v", got[2].Items)
 	}
+	if got[2].Items[0].ToolResult.CallID != "c1" {
+		t.Fatalf("expected paired CallID c1, got %q", got[2].Items[0].ToolResult.CallID)
+	}
+}
+
+func TestTranscriptToolRenderingRealAGYFormat(t *testing.T) {
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	rawLines := []string{
+		`{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-28T06:00:00Z","content":"<USER_REQUEST>\nedit and run\n</USER_REQUEST>"}`,
+		// Real AGY format: no tool_call id, double-JSON-encoded args.
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-28T06:00:01Z","tool_calls":[{"name":"write_file","args":{"Path":"\"/tmp/demo/hello.txt\"","Content":"\"line1\\nline2\\n\""}},{"name":"edit_file","args":{"Path":"\"/tmp/demo/hello.txt\"","Target":"\"line2\"","Replacement":"\"line2-updated\""}},{"name":"run_command","args":{"CommandLine":"\"cat /tmp/demo/hello.txt\"","WaitMsBeforeAsync":"5000","toolSummary":"\"Read hello.txt\""}},{"name":"call_mcp_tool","args":{"ServerName":"\"vandra_cd0ec44e\"","ToolName":"\"file_show\"","Arguments":"{\"path\":\"/tmp/demo/hello.txt\"}"}}]}`,
+		`{"step_index":2,"type":"GENERIC","created_at":"2026-12-28T06:00:02Z","status":"DONE","content":"Created At: 2026-12-28T14:00:02+08:00\nCompleted At: 2026-12-28T14:00:02+08:00\nCreated file."}`,
+		`{"step_index":3,"type":"GENERIC","created_at":"2026-12-28T06:00:03Z","status":"DONE","content":"Created At: 2026-12-28T14:00:03+08:00\nCompleted At: 2026-12-28T14:00:03+08:00\nApplied 1 edit."}`,
+		`{"step_index":4,"type":"GENERIC","created_at":"2026-12-28T06:00:04Z","status":"DONE","exit_code":0,"content":"Created At: 2026-12-28T14:00:04+08:00\nCompleted At: 2026-12-28T14:00:04+08:00\nline1\nline2-updated\n"}`,
+		`{"step_index":5,"type":"GENERIC","created_at":"2026-12-28T06:00:05Z","status":"ERROR","exit_code":1,"content":"Created At: 2026-12-28T14:00:05+08:00\nCompleted At: 2026-12-28T14:00:05+08:00\nnot found"}`,
+	}
+	content := strings.Join(rawLines, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := ReadRange(tp, 0, 0, 100, 1<<20, true, false)
+	if err != nil || len(got) != len(rawLines) {
+		t.Fatalf("ReadRange = (%d, %v)", len(got), err)
+	}
+
+	// Verify all 4 tool calls on step 1.
+	calls := got[1].Items
+	if len(calls) != 4 {
+		t.Fatalf("got %d tool calls, want 4", len(calls))
+	}
+	// 1) write_file: clean unquoted path + ADD FileChange with content.
+	w := calls[0].ToolCall
+	if w.CallID != "agy:1:0" || w.Title != "/tmp/demo/hello.txt" || w.Kind != rpc.ToolKindEdit {
+		t.Fatalf("write_file call = %+v", w)
+	}
+	if len(w.Changes) != 1 || w.Changes[0].Kind != rpc.FileChangeKindAdd || w.Changes[0].Path != "/tmp/demo/hello.txt" || w.Changes[0].Diff != "line1\nline2\n" {
+		t.Fatalf("write_file changes = %+v", w.Changes)
+	}
+	// 2) edit_file: UPDATE FileChange with unified diff hunk.
+	e := calls[1].ToolCall
+	if e.CallID != "agy:1:1" || e.Title != "/tmp/demo/hello.txt" || len(e.Changes) != 1 || e.Changes[0].Kind != rpc.FileChangeKindUpdate {
+		t.Fatalf("edit_file call = %+v", e)
+	}
+	if !strings.Contains(e.Changes[0].Diff, "-line2\n+line2-updated\n") {
+		t.Fatalf("edit_file diff = %q", e.Changes[0].Diff)
+	}
+	// 3) run_command: Title is actual CommandLine, not toolSummary; Input is cleanly decoded JSON.
+	cmd := calls[2].ToolCall
+	if cmd.CallID != "agy:1:2" || cmd.Title != "cat /tmp/demo/hello.txt" || cmd.Kind != rpc.ToolKindExecute {
+		t.Fatalf("run_command call = %+v", cmd)
+	}
+	if strings.Contains(cmd.Input, `\"cat`) {
+		t.Fatalf("run_command input still double-encoded: %s", cmd.Input)
+	}
+	// 4) call_mcp_tool on vandra_* server: mapped to NodeTool with unwrapped Arguments.
+	mcp := calls[3].ToolCall
+	if mcp.CallID != "agy:1:3" || mcp.NodeTool != "file_show" || mcp.Title != "file_show" || mcp.Input != `{"path":"/tmp/demo/hello.txt"}` {
+		t.Fatalf("vandra mcp call = %+v", mcp)
+	}
+
+	// Verify 1-to-1 sequential pairing & cleaned output headers on GENERIC steps.
+	for i := 0; i < 4; i++ {
+		res := got[2+i].Items[0].ToolResult
+		wantID := "agy:1:" + string(rune('0'+i))
+		if res == nil || res.CallID != wantID {
+			t.Fatalf("result %d = %+v, want CallID %s", i, res, wantID)
+		}
+		if strings.Contains(res.Output, "Created At:") {
+			t.Fatalf("result %d still has timestamp header: %q", i, res.Output)
+		}
+	}
+	if got[4].Items[0].ToolResult.Output != "line1\nline2-updated\n" || got[4].Items[0].ToolResult.Error {
+		t.Fatalf("cmd result = %+v", got[4].Items[0].ToolResult)
+	}
+	if !got[5].Items[0].ToolResult.Error || got[5].Items[0].ToolResult.Output != "not found" {
+		t.Fatalf("err result = %+v", got[5].Items[0].ToolResult)
+	}
+
+	// Verify mid-file ReadRange still pairs GENERIC results to step 1's CallIDs!
+	midOffset := int64(len(rawLines[0]) + 1 + len(rawLines[1]) + 1 + len(rawLines[2]) + 1)
+	tail, _, err := ReadRange(tp, midOffset, 0, 100, 1<<20, true, false)
+	if err != nil || len(tail) != 3 {
+		t.Fatalf("mid-file ReadRange = (%d, %v)", len(tail), err)
+	}
+	if tail[0].Items[0].ToolResult.CallID != "agy:1:1" || tail[1].Items[0].ToolResult.CallID != "agy:1:2" || tail[2].Items[0].ToolResult.CallID != "agy:1:3" {
+		t.Fatalf("mid-file paired IDs = %q, %q, %q", tail[0].Items[0].ToolResult.CallID, tail[1].Items[0].ToolResult.CallID, tail[2].Items[0].ToolResult.CallID)
+	}
+
+	// Verify protobuf encoding includes FileChange without error.
+	if enc := rpc.EncodeLinesRead(got); len(enc) == 0 {
+		t.Fatal("EncodeLinesRead returned empty bytes")
+	}
 }
 
 func TestAnalyzeScreenStatesAndApprovalDialog(t *testing.T) {

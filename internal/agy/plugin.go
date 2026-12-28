@@ -751,12 +751,13 @@ func (p *Plugin) handleRead(params json.RawMessage) (any, error) {
 		}
 	case in.Lines != nil:
 		read = make([]rpc.LineRead, 0, len(in.Lines.Lines))
+		state := &TranscriptState{}
 		for _, b64 := range in.Lines.Lines {
 			raw, err := base64.StdEncoding.DecodeString(b64)
 			if err != nil {
 				return nil, fmt.Errorf("%w: invalid line base64", rpc.ErrParams)
 			}
-			read = append(read, ProjectLine(raw, "", in.Project, meter))
+			read = append(read, ProjectLineStateful(raw, "", in.Project, meter, state))
 		}
 	}
 	return map[string]any{

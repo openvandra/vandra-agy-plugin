@@ -26,6 +26,19 @@ var (
 	reTruncMarker = regexp.MustCompile(`<truncated \d+ bytes>`)
 )
 
+const (
+	maxToolInputBytes  = 32 << 10
+	maxToolOutputBytes = 64 << 10
+	maxToolDiffBytes   = 128 << 10
+)
+
+// TranscriptState tracks pending tool call IDs across consecutive lines so
+// AGY's sequential GENERIC tool results pair 1-to-1 with PLANNER_RESPONSE
+// tool_calls (which omit per-call IDs in AGY's transcript.jsonl).
+type TranscriptState struct {
+	pending []string
+}
+
 // AppDataDir returns Antigravity CLI's app data directory (~/.gemini/antigravity-cli).
 func AppDataDir() string {
 	if d := os.Getenv("ANTIGRAVITY_APP_DATA_DIR"); d != "" {
@@ -106,16 +119,16 @@ func parseTimeMs(ts string) int64 {
 func classifyToolKind(name string) rpc.ToolKind {
 	n := strings.ToLower(name)
 	switch {
-	case strings.Contains(n, "read_file") || strings.Contains(n, "read_resource") || strings.Contains(n, "list_"):
-		return rpc.ToolKindRead
-	case strings.Contains(n, "edit_file") || strings.Contains(n, "write_file"):
-		return rpc.ToolKindEdit
-	case strings.Contains(n, "search") || strings.Contains(n, "grep") || strings.Contains(n, "find"):
-		return rpc.ToolKindSearch
-	case strings.Contains(n, "run_command") || strings.Contains(n, "command") || strings.Contains(n, "bash"):
-		return rpc.ToolKindExecute
-	case strings.Contains(n, "web") || strings.Contains(n, "fetch") || strings.Contains(n, "browser"):
+	case n == "search_web" || n == "read_url_content" || strings.Contains(n, "web") || strings.Contains(n, "fetch") || strings.Contains(n, "browser"):
 		return rpc.ToolKindFetch
+	case n == "read_file" || n == "view_file" || n == "view_file_outline" || n == "view_code_item" || n == "list_dir" || strings.Contains(n, "read_resource") || strings.Contains(n, "list_"):
+		return rpc.ToolKindRead
+	case n == "edit_file" || n == "write_file" || n == "write_to_file" || n == "replace_file_content" || n == "multi_replace_file_content" || n == "apply_patch":
+		return rpc.ToolKindEdit
+	case n == "grep_search" || n == "find_by_name" || n == "glob" || strings.Contains(n, "grep") || strings.Contains(n, "find") || strings.Contains(n, "search"):
+		return rpc.ToolKindSearch
+	case n == "run_command" || n == "command_status" || n == "bash" || n == "exec" || strings.Contains(n, "command"):
+		return rpc.ToolKindExecute
 	case strings.Contains(n, "subagent") || strings.Contains(n, "swarm") || strings.Contains(n, "workflow"):
 		return rpc.ToolKindDelegate
 	default:
@@ -123,20 +136,306 @@ func classifyToolKind(name string) rpc.ToolKind {
 	}
 }
 
-func toolTitle(name string, args json.RawMessage) string {
-	var m map[string]any
-	if json.Unmarshal(args, &m) == nil {
-		for _, k := range []string{"toolSummary", "CommandLine", "Path", "query", "Description", "Role", "ToolName"} {
-			if s, ok := m[k].(string); ok && strings.TrimSpace(s) != "" {
-				s = strings.TrimSpace(s)
-				if len(s) > 120 {
-					return s[:120] + "…"
-				}
+// decodeArgMap normalizes AGY's tool_calls[].args, where each map value is
+// stored as a JSON-encoded string (e.g. `"Path":"\"/a/b\""`, `"Edits":"[...]"`),
+// while also accepting standard native JSON object arguments.
+func decodeArgMap(raw json.RawMessage) (map[string]any, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil, ""
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+		return nil, string(trimmed)
+	}
+	allStrings := len(rawMap) > 0
+	hasNestedJSON := false
+	strVals := make(map[string]string, len(rawMap))
+	for k, v := range rawMap {
+		var s string
+		if json.Unmarshal(v, &s) != nil {
+			allStrings = false
+			break
+		}
+		strVals[k] = s
+		if looksJSONEncoded(s) {
+			var probe any
+			if json.Unmarshal([]byte(s), &probe) == nil {
+				hasNestedJSON = true
+			}
+		}
+	}
+	decoded := make(map[string]any, len(rawMap))
+	if allStrings && hasNestedJSON {
+		for k, s := range strVals {
+			var nested any
+			if json.Unmarshal([]byte(s), &nested) == nil {
+				decoded[k] = nested
+			} else {
+				decoded[k] = s
+			}
+		}
+	} else {
+		if err := json.Unmarshal(trimmed, &decoded); err != nil {
+			return nil, string(trimmed)
+		}
+	}
+	clean, err := json.Marshal(decoded)
+	if err != nil {
+		return decoded, string(trimmed)
+	}
+	return decoded, string(clean)
+}
+
+func looksJSONEncoded(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 {
+		return false
+	}
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '{' && s[len(s)-1] == '}') || (s[0] == '[' && s[len(s)-1] == ']')) {
+		return true
+	}
+	return s == "true" || s == "false" || s == "null"
+}
+
+func argString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			if s := strings.TrimSpace(v); s != "" {
 				return s
 			}
 		}
 	}
-	return name
+	return ""
+}
+
+func truncateString(s string, maxLen int) (string, bool) {
+	if len(s) <= maxLen {
+		return s, false
+	}
+	// Avoid splitting a multi-byte UTF-8 rune.
+	cut := maxLen
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return s[:cut], true
+}
+
+func toolTitle(name string, m map[string]any) string {
+	if m == nil {
+		return name
+	}
+	var candidate string
+	switch strings.ToLower(name) {
+	case "run_command", "bash", "exec":
+		candidate = argString(m, "CommandLine", "command", "toolSummary")
+	case "read_file", "view_file", "view_file_outline", "view_code_item", "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content":
+		candidate = argString(m, "Path", "TargetFile", "AbsolutePath", "file_path", "path")
+	case "read_resource", "list_resources":
+		candidate = argString(m, "Uri", "ServerName")
+	case "grep_search", "find_by_name", "glob":
+		candidate = argString(m, "Query", "Pattern", "query", "pattern")
+	case "search_web", "read_url_content", "web_fetch":
+		candidate = argString(m, "query", "Query", "Url", "url")
+	case "call_mcp_tool":
+		srv := argString(m, "ServerName")
+		tn := argString(m, "ToolName")
+		if srv != "" && tn != "" {
+			candidate = srv + ": " + tn
+		} else {
+			candidate = argString(m, "ToolName", "ServerName")
+		}
+	case "invoke_subagent":
+		candidate = argString(m, "Role", "TypeName", "Prompt")
+	case "manage_task":
+		act := argString(m, "Action")
+		tid := argString(m, "TaskId")
+		if act != "" && tid != "" {
+			candidate = act + " " + tid
+		} else {
+			candidate = act
+		}
+	default:
+		candidate = argString(m, "CommandLine", "Path", "TargetFile", "query", "Query", "toolSummary", "Description", "Role", "ToolName", "Prompt")
+	}
+	if candidate == "" {
+		return name
+	}
+	if i := strings.IndexAny(candidate, "\r\n"); i >= 0 {
+		candidate = strings.TrimSpace(candidate[:i])
+	}
+	if len(candidate) > 120 {
+		s, _ := truncateString(candidate, 120)
+		return s + "…"
+	}
+	return candidate
+}
+
+func buildFileChanges(name string, m map[string]any) []rpc.FileChange {
+	if m == nil {
+		return nil
+	}
+	path := argString(m, "Path", "TargetFile", "AbsolutePath", "file_path", "path")
+	if path == "" {
+		return nil
+	}
+	switch strings.ToLower(name) {
+	case "write_file", "write_to_file":
+		content, _ := m["Content"].(string)
+		if content == "" {
+			content, _ = m["CodeContent"].(string)
+		}
+		diff, trunc := truncateString(content, maxToolDiffBytes)
+		return []rpc.FileChange{{
+			Path:          path,
+			Kind:          rpc.FileChangeKindAdd,
+			Diff:          diff,
+			DiffTruncated: trunc,
+		}}
+	case "edit_file", "replace_file_content", "multi_replace_file_content":
+		type editPair struct {
+			target      string
+			replacement string
+		}
+		var pairs []editPair
+		if rawEdits, ok := m["Edits"].([]any); ok {
+			for _, item := range rawEdits {
+				if em, ok := item.(map[string]any); ok {
+					t, _ := em["Target"].(string)
+					r, _ := em["Replacement"].(string)
+					if t != "" || r != "" {
+						pairs = append(pairs, editPair{target: t, replacement: r})
+					}
+				}
+			}
+		} else if rawChunks, ok := m["ReplacementChunks"].([]any); ok {
+			for _, item := range rawChunks {
+				if em, ok := item.(map[string]any); ok {
+					t, _ := em["TargetContent"].(string)
+					r, _ := em["ReplacementContent"].(string)
+					if t != "" || r != "" {
+						pairs = append(pairs, editPair{target: t, replacement: r})
+					}
+				}
+			}
+		} else {
+			t, _ := m["Target"].(string)
+			r, _ := m["Replacement"].(string)
+			if t == "" && r == "" {
+				t, _ = m["TargetContent"].(string)
+				r, _ = m["ReplacementContent"].(string)
+			}
+			if t != "" || r != "" {
+				pairs = append(pairs, editPair{target: t, replacement: r})
+			}
+		}
+		var sb strings.Builder
+		if len(pairs) > 0 {
+			sb.WriteString("--- a/" + path + "\n")
+			sb.WriteString("+++ b/" + path + "\n")
+			for _, p := range pairs {
+				oldLines := splitDiffLines(p.target)
+				newLines := splitDiffLines(p.replacement)
+				fmt.Fprintf(&sb, "@@ -1,%d +1,%d @@\n", len(oldLines), len(newLines))
+				for _, l := range oldLines {
+					sb.WriteByte('-')
+					sb.WriteString(l)
+					sb.WriteByte('\n')
+				}
+				for _, l := range newLines {
+					sb.WriteByte('+')
+					sb.WriteString(l)
+					sb.WriteByte('\n')
+				}
+			}
+		}
+		diff, trunc := truncateString(sb.String(), maxToolDiffBytes)
+		return []rpc.FileChange{{
+			Path:          path,
+			Kind:          rpc.FileChangeKindUpdate,
+			Diff:          diff,
+			DiffTruncated: trunc,
+		}}
+	}
+	return nil
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	s = strings.TrimSuffix(s, "\n")
+	return strings.Split(s, "\n")
+}
+
+func buildToolCall(baseID string, idx int, tc RawToolCall) *rpc.ToolCall {
+	callID := tc.ID
+	if callID == "" {
+		callID = baseID + ":" + strconv.Itoa(idx)
+	}
+	decoded, cleanInput := decodeArgMap(tc.Args)
+	toolName := tc.Name
+	title := toolTitle(tc.Name, decoded)
+	kind := classifyToolKind(tc.Name)
+	var nodeTool string
+
+	// Map Vandra's own MCP tools so Vandra Web UI renders dedicated NodeTool cards.
+	if strings.EqualFold(tc.Name, "call_mcp_tool") && decoded != nil {
+		srv := argString(decoded, "ServerName")
+		tn := argString(decoded, "ToolName")
+		if isVandraMCPServer(srv) && tn != "" {
+			nodeTool = tn
+			toolName = "mcp__" + srv + "__" + tn
+			title = tn
+			if argsVal, ok := decoded["Arguments"]; ok && argsVal != nil {
+				if b, err := json.Marshal(argsVal); err == nil {
+					cleanInput = string(b)
+				}
+			}
+		}
+	} else if name, ok := strings.CutPrefix(tc.Name, "mcp__vandra__"); ok && name != "" {
+		nodeTool = name
+		title = name
+	}
+
+	input, truncated := truncateString(cleanInput, maxToolInputBytes)
+	var changes []rpc.FileChange
+	if kind == rpc.ToolKindEdit {
+		changes = buildFileChanges(tc.Name, decoded)
+	}
+	return &rpc.ToolCall{
+		CallID:         callID,
+		Tool:           toolName,
+		Title:          title,
+		Kind:           kind,
+		Input:          input,
+		InputTruncated: truncated,
+		Changes:        changes,
+		NodeTool:       nodeTool,
+	}
+}
+
+func isVandraMCPServer(server string) bool {
+	s := strings.ToLower(strings.TrimSpace(server))
+	return s == "vandra" || strings.HasPrefix(s, "vandra_") || strings.HasPrefix(s, "vandra-")
+}
+
+// cleanGenericOutput strips AGY's leading "Created At: ..." / "Completed At: ..."
+// metadata headers from GENERIC tool result content.
+func cleanGenericOutput(s string) string {
+	for {
+		line, rest, hasNL := strings.Cut(s, "\n")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Created At:") || strings.HasPrefix(trimmed, "Completed At:") {
+			if !hasNL {
+				return ""
+			}
+			s = rest
+			continue
+		}
+		break
+	}
+	return s
 }
 
 func loadFullStep(transcriptPath string, stepIndex int) *RawStep {
@@ -171,6 +470,12 @@ func loadFullStep(transcriptPath string, stepIndex int) *RawStep {
 // LineRead (items + linewise usage). If transcriptPath is non-empty and the
 // step has truncated fields, transcript_full.jsonl is consulted.
 func ProjectLine(raw []byte, transcriptPath string, project, meter bool) rpc.LineRead {
+	return ProjectLineStateful(raw, transcriptPath, project, meter, nil)
+}
+
+// ProjectLineStateful projects one raw JSONL line while maintaining pending
+// tool call IDs across lines so sequential GENERIC steps attach to their calls.
+func ProjectLineStateful(raw []byte, transcriptPath string, project, meter bool, state *TranscriptState) rpc.LineRead {
 	lr := rpc.LineRead{Size: int64(len(raw))}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -200,11 +505,17 @@ func ProjectLine(raw []byte, transcriptPath string, project, meter bool) rpc.Lin
 		})
 	}
 	if !project {
+		if state != nil {
+			advanceTranscriptState(state, st, baseID)
+		}
 		return lr
 	}
 
 	switch st.Type {
 	case "USER_INPUT":
+		if state != nil {
+			state.pending = nil
+		}
 		text := CleanUserText(st.Content)
 		if text != "" {
 			lr.Items = append(lr.Items, rpc.Item{
@@ -228,41 +539,29 @@ func ProjectLine(raw []byte, transcriptPath string, project, meter bool) rpc.Lin
 				AgentText: &text,
 			})
 		}
+		var newPending []string
 		for i, tc := range st.ToolCalls {
-			callID := tc.ID
-			if callID == "" {
-				callID = baseID + ":" + strconv.Itoa(i)
-			}
-			input := string(tc.Args)
-			truncated := false
-			if len(input) > 32<<10 {
-				input = input[:32<<10]
-				truncated = true
-			}
+			call := buildToolCall(baseID, i, tc)
+			newPending = append(newPending, call.CallID)
 			lr.Items = append(lr.Items, rpc.Item{
-				ID:   baseID + ":call:" + strconv.Itoa(i),
-				AtMs: atMs,
-				ToolCall: &rpc.ToolCall{
-					CallID:         callID,
-					Tool:           tc.Name,
-					Title:          toolTitle(tc.Name, tc.Args),
-					Kind:           classifyToolKind(tc.Name),
-					Input:          input,
-					InputTruncated: truncated,
-				},
+				ID:       baseID + ":call:" + strconv.Itoa(i),
+				AtMs:     atMs,
+				ToolCall: call,
 			})
 		}
-	case "GENERIC":
-		output := st.Content
-		truncated := false
-		if len(output) > 32<<10 {
-			output = output[:32<<10]
-			truncated = true
+		if state != nil {
+			state.pending = newPending
 		}
+	case "GENERIC":
+		output, truncated := truncateString(cleanGenericOutput(st.Content), maxToolOutputBytes)
 		isErr := (st.ExitCode != nil && *st.ExitCode != 0) || strings.EqualFold(st.Status, "ERROR")
 		callID := st.ToolCallID
 		if callID == "" {
 			callID = st.CallID
+		}
+		if callID == "" && state != nil && len(state.pending) > 0 {
+			callID = state.pending[0]
+			state.pending = state.pending[1:]
 		}
 		if callID == "" {
 			callID = baseID
@@ -275,6 +574,7 @@ func ProjectLine(raw []byte, transcriptPath string, project, meter bool) rpc.Lin
 				Error:           isErr,
 				Output:          output,
 				OutputTruncated: truncated,
+				Running:         strings.EqualFold(st.Status, "RUNNING"),
 			},
 		})
 	case "ERROR_MESSAGE":
@@ -301,6 +601,82 @@ func ProjectLine(raw []byte, transcriptPath string, project, meter bool) rpc.Lin
 		})
 	}
 	return lr
+}
+
+func advanceTranscriptState(state *TranscriptState, st RawStep, baseID string) {
+	switch st.Type {
+	case "USER_INPUT":
+		state.pending = nil
+	case "PLANNER_RESPONSE":
+		pending := make([]string, 0, len(st.ToolCalls))
+		for i, tc := range st.ToolCalls {
+			id := tc.ID
+			if id == "" {
+				id = baseID + ":" + strconv.Itoa(i)
+			}
+			pending = append(pending, id)
+		}
+		state.pending = pending
+	case "GENERIC":
+		if st.ToolCallID == "" && st.CallID == "" && len(state.pending) > 0 {
+			state.pending = state.pending[1:]
+		}
+	}
+}
+
+func seedTranscriptState(f *os.File, upTo int64) *TranscriptState {
+	state := &TranscriptState{}
+	if upTo <= 0 {
+		return state
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return state
+	}
+	r := bufio.NewReaderSize(io.LimitReader(f, upTo), 64<<10)
+	type lightStep struct {
+		StepIndex  int    `json:"step_index"`
+		Type       string `json:"type"`
+		ToolCallID string `json:"tool_call_id"`
+		CallID     string `json:"call_id"`
+		ToolCalls  []struct {
+			ID string `json:"id"`
+		} `json:"tool_calls"`
+	}
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) == 0 {
+			break
+		}
+		if line[len(line)-1] != '\n' {
+			break
+		}
+		var ls lightStep
+		if json.Unmarshal(bytes.TrimSpace(line), &ls) == nil && ls.Type != "" {
+			switch ls.Type {
+			case "USER_INPUT":
+				state.pending = nil
+			case "PLANNER_RESPONSE":
+				baseID := fmt.Sprintf("agy:%d", ls.StepIndex)
+				pending := make([]string, 0, len(ls.ToolCalls))
+				for i, tc := range ls.ToolCalls {
+					id := tc.ID
+					if id == "" {
+						id = baseID + ":" + strconv.Itoa(i)
+					}
+					pending = append(pending, id)
+				}
+				state.pending = pending
+			case "GENERIC":
+				if ls.ToolCallID == "" && ls.CallID == "" && len(state.pending) > 0 {
+					state.pending = state.pending[1:]
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return state
 }
 
 // ReadRange reads complete lines from path starting at byte offset `from` up to
@@ -334,6 +710,10 @@ func ReadRange(path string, from, to int64, maxLines int, maxBytes int64, projec
 	if from >= end {
 		return nil, from, nil
 	}
+	var state *TranscriptState
+	if project {
+		state = seedTranscriptState(f, from)
+	}
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return nil, from, err
 	}
@@ -350,7 +730,7 @@ func ReadRange(path string, from, to int64, maxLines int, maxBytes int64, projec
 		if line[len(line)-1] != '\n' {
 			break
 		}
-		out = append(out, ProjectLine(line, path, project, meter))
+		out = append(out, ProjectLineStateful(line, path, project, meter, state))
 		readBytes += int64(len(line))
 		pos += int64(len(line))
 		if err != nil {

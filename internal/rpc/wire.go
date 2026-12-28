@@ -34,6 +34,24 @@ type Item struct {
 	Notice       *Notice
 }
 
+// FileChangeKind matches vandra.app.v1.FileChangeKind.
+type FileChangeKind uint64
+
+const (
+	FileChangeKindUnspecified FileChangeKind = 0
+	FileChangeKindAdd         FileChangeKind = 1
+	FileChangeKindDelete      FileChangeKind = 2
+	FileChangeKindUpdate      FileChangeKind = 3
+)
+
+type FileChange struct {
+	Path          string
+	Kind          FileChangeKind
+	Diff          string
+	DiffTruncated bool
+	MovePath      string
+}
+
 type ToolCall struct {
 	CallID         string
 	Tool           string
@@ -41,6 +59,7 @@ type ToolCall struct {
 	Kind           ToolKind
 	Input          string
 	InputTruncated bool
+	Changes        []FileChange
 	NodeTool       string
 }
 
@@ -49,6 +68,7 @@ type ToolResult struct {
 	Error           bool
 	Output          string
 	OutputTruncated bool
+	Running         bool
 }
 
 type Notice struct {
@@ -109,6 +129,26 @@ func (it Item) LiveJSON() map[string]any {
 		if it.ToolCall.InputTruncated {
 			tc["inputTruncated"] = true
 		}
+		if len(it.ToolCall.Changes) > 0 {
+			changes := make([]map[string]any, 0, len(it.ToolCall.Changes))
+			for _, c := range it.ToolCall.Changes {
+				cm := map[string]any{"path": c.Path}
+				if c.Kind != 0 {
+					cm["kind"] = fileChangeKindJSON(c.Kind)
+				}
+				if c.Diff != "" {
+					cm["diff"] = c.Diff
+				}
+				if c.DiffTruncated {
+					cm["diffTruncated"] = true
+				}
+				if c.MovePath != "" {
+					cm["movePath"] = c.MovePath
+				}
+				changes = append(changes, cm)
+			}
+			tc["changes"] = changes
+		}
 		if it.ToolCall.NodeTool != "" {
 			tc["nodeTool"] = it.ToolCall.NodeTool
 		}
@@ -123,6 +163,9 @@ func (it Item) LiveJSON() map[string]any {
 		}
 		if it.ToolResult.OutputTruncated {
 			tr["outputTruncated"] = true
+		}
+		if it.ToolResult.Running {
+			tr["running"] = true
 		}
 		m["toolResult"] = tr
 	case it.Compaction != nil:
@@ -155,6 +198,19 @@ func toolKindJSON(k ToolKind) string {
 		return "TOOL_KIND_DELEGATE"
 	default:
 		return "TOOL_KIND_UNSPECIFIED"
+	}
+}
+
+func fileChangeKindJSON(k FileChangeKind) string {
+	switch k {
+	case FileChangeKindAdd:
+		return "FILE_CHANGE_KIND_ADD"
+	case FileChangeKindDelete:
+		return "FILE_CHANGE_KIND_DELETE"
+	case FileChangeKindUpdate:
+		return "FILE_CHANGE_KIND_UPDATE"
+	default:
+		return "FILE_CHANGE_KIND_UNSPECIFIED"
 	}
 }
 
@@ -212,6 +268,25 @@ func encodeItem(it Item) []byte {
 		if it.ToolCall.InputTruncated {
 			tc = appendBool(tc, 6, true)
 		}
+		for _, c := range it.ToolCall.Changes {
+			var fc []byte
+			if c.Path != "" {
+				fc = appendString(fc, 1, c.Path)
+			}
+			if c.Kind != 0 {
+				fc = appendVarint(fc, 2, uint64(c.Kind))
+			}
+			if c.Diff != "" {
+				fc = appendString(fc, 3, c.Diff)
+			}
+			if c.DiffTruncated {
+				fc = appendBool(fc, 4, true)
+			}
+			if c.MovePath != "" {
+				fc = appendString(fc, 5, c.MovePath)
+			}
+			tc = appendBytes(tc, 7, fc)
+		}
 		if it.ToolCall.NodeTool != "" {
 			tc = appendString(tc, 8, it.ToolCall.NodeTool)
 		}
@@ -229,6 +304,9 @@ func encodeItem(it Item) []byte {
 		}
 		if it.ToolResult.OutputTruncated {
 			tr = appendBool(tr, 4, true)
+		}
+		if it.ToolResult.Running {
+			tr = appendBool(tr, 7, true)
 		}
 		b = appendBytes(b, 6, tr)
 	case it.Compaction != nil:
