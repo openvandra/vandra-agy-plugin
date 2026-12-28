@@ -135,9 +135,21 @@ func ParseModels(out []byte) []Model {
 
 // FetchModels runs `agy models` and returns the parsed catalog.
 func FetchModels(ctx context.Context, agyBin string) ([]Model, error) {
+	return FetchModelsEnv(ctx, agyBin, nil, "")
+}
+
+// FetchModelsEnv runs `agy models` with optional isolated environment and cwd.
+func FetchModelsEnv(ctx context.Context, agyBin string, env []string, dir string) ([]Model, error) {
 	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(runCtx, agyBin, "models").Output()
+	cmd := exec.CommandContext(runCtx, agyBin, "models")
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
@@ -220,9 +232,21 @@ func ParseUsage(b []byte) []LimitWindow {
 
 // FetchPlanLimits runs `agy usage --json` and parses its quota windows.
 func FetchPlanLimits(ctx context.Context, agyBin string) []LimitWindow {
+	return FetchPlanLimitsEnv(ctx, agyBin, nil, "")
+}
+
+// FetchPlanLimitsEnv runs `agy usage --json` with optional isolated environment and cwd.
+func FetchPlanLimitsEnv(ctx context.Context, agyBin string, env []string, dir string) []LimitWindow {
 	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(runCtx, agyBin, "usage", "--json").Output()
+	cmd := exec.CommandContext(runCtx, agyBin, "usage", "--json")
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

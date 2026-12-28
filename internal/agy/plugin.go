@@ -25,6 +25,7 @@ import (
 const (
 	labelSession = "vandra_session"
 	labelAgent   = "vandra_agent"
+	labelAccount = "vandra_account"
 	agentTag     = "agy"
 )
 
@@ -37,12 +38,14 @@ type sessionRef struct {
 	Permission string         `json:"permission"`
 	Model      string         `json:"model"`
 	Effort     string         `json:"effort"`
+	Provider   *ProviderRef   `json:"provider,omitempty"`
 	Tools      []mcpshim.Tool `json:"tools"`
 }
 
 type sessionState struct {
 	id             string
 	cwd            string
+	accountID      string
 	termAddr       string
 	native         string
 	logPath        string
@@ -66,10 +69,21 @@ type Plugin struct {
 	appDataDir string
 	detached   bool
 
-	mu       sync.Mutex
-	sessions map[string]*sessionState
-	models   []Model
-	viewers  sync.Map // out -> *terminalViewer
+	// Overridable in tests for deterministic isolated-account testing.
+	realHome      string
+	wrapOS        string
+	baseEnv       []string
+	statusTimeout time.Duration
+	signInTimeout time.Duration
+
+	mu         sync.Mutex
+	closed     bool
+	sessions   map[string]*sessionState
+	models     []Model
+	acctModels map[string][]Model
+	signing    map[string]context.CancelFunc
+	deleting   map[string]bool
+	viewers    sync.Map // out -> *terminalViewer
 }
 
 // New constructs a Plugin. If hc is nil, a default herdr-core client is created.
@@ -82,6 +96,9 @@ func New(hc *herdr.Client, selfBinary string) *Plugin {
 		selfBinary: selfBinary,
 		appDataDir: AppDataDir(),
 		sessions:   make(map[string]*sessionState),
+		acctModels: make(map[string][]Model),
+		signing:    make(map[string]context.CancelFunc),
+		deleting:   make(map[string]bool),
 	}
 }
 
@@ -93,6 +110,10 @@ func (p *Plugin) AttachConn(c *rpc.Conn) { p.conn = c }
 // started during this plugin lifetime are terminated cleanly.
 func (p *Plugin) Close() {
 	p.mu.Lock()
+	p.closed = true
+	for _, cancel := range p.signing {
+		cancel()
+	}
 	detached := p.detached
 	var addrs []string
 	if !detached {
@@ -142,8 +163,22 @@ func (p *Plugin) Handle(ctx context.Context, id int64, method string, params jso
 		return rpc.Empty{}, err
 	case "commands":
 		return map[string]any{"commands": SlashCommands()}, nil
+	case "account":
+		return p.handleAccount(ctx)
 	case "plan-limits":
-		return map[string]any{"windows": FetchPlanLimits(ctx, p.program)}, nil
+		return p.handlePlanLimits(ctx, params)
+	case "account-probe":
+		return p.handleAccountProbe(ctx, params)
+	case "account-sign-in":
+		return p.handleAccountSignIn(ctx, params)
+	case "account-delete":
+		return rpc.Empty{}, p.handleAccountDelete(ctx, params)
+	case "account-models":
+		return p.handleAccountModels(ctx, params)
+	case "account-transfer":
+		return rpc.Empty{}, p.handleAccountTransfer(ctx, params)
+	case "account-transfer-finish":
+		return rpc.Empty{}, p.handleAccountTransferFinish(ctx, params)
 	case "steer":
 		return rpc.Empty{}, p.handleSteer(ctx, params)
 	case "compact":
@@ -226,27 +261,36 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 	p.dir = in.Dir
 	p.program = program
 	p.broker = broker
+	p.recoverAllAccountTokens()
 
-	return map[string]any{
-		"protocol": rpc.Protocol,
-		"capabilities": []string{
-			"terminal_stream",
-			"models",
-			"discoverModels",
-			"commands",
-			"plan_limits",
-			"usage",
-			"usage-linewise",
-			"steer",
-			"compact",
-			"permission",
-			"installed",
-			"processes",
-			"stops",
-			"resting",
-			"dormant",
-			"stop-for-archive",
-		},
+	caps := []string{
+		"terminal_stream",
+		"models",
+		"discoverModels",
+		"session_models",
+		"commands",
+		"account",
+		"restricts",
+		"plan_limits",
+		"usage",
+		"usage-linewise",
+		"steer",
+		"compact",
+		"permission",
+		"installed",
+		"processes",
+		"stops",
+		"resting",
+		"dormant",
+		"stop-for-archive",
+	}
+	if supportsAgentAccounts() {
+		caps = append(caps, "agent_accounts", "agent_account_switch")
+	}
+
+	reply := map[string]any{
+		"protocol":     rpc.Protocol,
+		"capabilities": caps,
 		"permissions": []map[string]any{
 			{
 				"id":          "plan",
@@ -281,7 +325,12 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 			},
 		},
 		"resume": "agy --conversation {id}",
-	}, nil
+	}
+	if supportsAgentAccounts() {
+		reply["agentAccounts"] = true
+		reply["agentAccountSwitch"] = true
+	}
+	return reply, nil
 }
 
 func findAgy(extraPath []string) string {
@@ -304,6 +353,11 @@ func findAgy(extraPath []string) string {
 }
 
 func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows int, display herdr.Display) (*sessionState, error) {
+	accountID, err := accountIDOf(s.Provider)
+	if err != nil {
+		return nil, err
+	}
+
 	p.mu.Lock()
 	existing := p.sessions[s.ID]
 	var savedNative string
@@ -319,10 +373,12 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 
 	if existing != nil && existing.termAddr != "" {
 		if t, err := p.herdr.Get(ctx, existing.termAddr); err == nil && t.State == "live" {
-			// Crossing the --dangerously-skip-permissions boundary requires
-			// restarting agy with --conversation <native>, because that flag is
-			// sticky for the entire process lifetime even after shift+tab.
-			if wantPerm != "" && (wantPerm == "bypass") != existing.launchedBypass {
+			// Switching accounts or crossing the --dangerously-skip-permissions
+			// boundary requires restarting agy with --conversation <native> in
+			// the target account's isolated HOME.
+			needRestart := existing.accountID != accountID ||
+				(wantPerm != "" && (wantPerm == "bypass") != existing.launchedBypass)
+			if needRestart {
 				existing.permMu.Lock()
 				p.mu.Lock()
 				isTurning := existing.turning
@@ -348,12 +404,14 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil && len(terms) > 0 {
 		t := terms[0]
 		launchedBypass := slices.Contains(t.Argv, "--dangerously-skip-permissions")
-		if wantPerm != "" && (wantPerm == "bypass") != launchedBypass {
+		termAccount := t.Labels[labelAccount]
+		if termAccount != accountID || (wantPerm != "" && (wantPerm == "bypass") != launchedBypass) {
 			_ = p.herdr.Kill(ctx, t.Address)
 		} else {
 			st := &sessionState{
 				id:             s.ID,
 				cwd:            s.Cwd,
+				accountID:      accountID,
 				termAddr:       t.Address,
 				native:         s.Native,
 				logPath:        filepath.Join(p.dir, "logs", s.ID+".log"),
@@ -387,10 +445,32 @@ spawnFresh:
 	s.Permission = mode
 	argv := buildAgyArgv(p.program, logPath, s)
 
-	env := map[string]string{}
-	for _, k := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR"} {
-		if v := os.Getenv(k); v != "" {
-			env[k] = v
+	var env map[string]string
+	if accountID != "" {
+		lock, ready, err := p.beginAccountRead(ctx, accountID, false)
+		if err != nil {
+			return nil, err
+		}
+		if !ready {
+			releaseAccount(lock)
+			return nil, &rpc.KindError{
+				Kind:      "oauth_expired",
+				Message:   "Antigravity account is signed out",
+				SignedOut: false,
+			}
+		}
+		_, acctHome, _, wrapperBin, prepErr := p.prepareAccountHome(accountID)
+		releaseAccount(lock)
+		if prepErr != nil {
+			return nil, prepErr
+		}
+		env = p.accountEnvMap(acctHome, wrapperBin)
+	} else {
+		env = map[string]string{}
+		for _, k := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR"} {
+			if v := os.Getenv(k); v != "" {
+				env[k] = v
+			}
 		}
 	}
 	var token string
@@ -411,7 +491,7 @@ spawnFresh:
 		Argv:    argv,
 		Cwd:     s.Cwd,
 		Env:     env,
-		Labels:  map[string]string{labelSession: s.ID, labelAgent: agentTag},
+		Labels:  map[string]string{labelSession: s.ID, labelAgent: agentTag, labelAccount: accountID},
 		Cols:    cols,
 		Rows:    rows,
 		Display: dispPtr,
@@ -422,6 +502,7 @@ spawnFresh:
 	st := &sessionState{
 		id:             s.ID,
 		cwd:            s.Cwd,
+		accountID:      accountID,
 		termAddr:       term.Address,
 		native:         s.Native,
 		logPath:        logPath,
@@ -468,10 +549,32 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 		return err
 	}
 
+	accountID, err := accountIDOf(in.Session.Provider)
+	if err != nil {
+		return err
+	}
+	var acctLock *os.File
+	if accountID != "" {
+		var ready bool
+		acctLock, ready, err = p.beginAccountRead(ctx, accountID, false)
+		if err != nil {
+			return err
+		}
+		defer releaseAccount(acctLock)
+		if !ready {
+			return &rpc.KindError{
+				Kind:      "oauth_expired",
+				Message:   "Antigravity account is signed out",
+				SignedOut: false,
+			}
+		}
+	}
+
 	st, err := p.ensureTerminal(ctx, in.Session, 120, 40, herdr.Display{})
 	if err != nil {
 		return err
 	}
+	dataDir := p.accountDataDir(st.accountID)
 	p.mu.Lock()
 	st.turning = true
 	p.mu.Unlock()
@@ -575,7 +678,7 @@ readyLoop:
 	}
 	var offset int64
 	if nativeID != "" {
-		if fi, err := os.Stat(TranscriptPath(p.appDataDir, nativeID)); err == nil {
+		if fi, err := os.Stat(TranscriptPath(dataDir, nativeID)); err == nil {
 			offset = fi.Size()
 		}
 	}
@@ -662,7 +765,7 @@ readyLoop:
 		if nativeID == "" {
 			return
 		}
-		tp := TranscriptPath(p.appDataDir, nativeID)
+		tp := TranscriptPath(dataDir, nativeID)
 		lines, nextPos, err := ReadRange(tp, offset, 0, 128, 1<<20, true, false)
 		if err != nil || nextPos <= offset {
 			return
@@ -995,17 +1098,53 @@ func (p *Plugin) handleTranscript(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 	native := s.Native
-	if native == "" {
+	var stateAccount string
+	if native == "" || s.Provider == nil {
 		p.mu.Lock()
 		if st := p.sessions[s.ID]; st != nil {
-			native = st.native
+			if native == "" {
+				native = st.native
+			}
+			stateAccount = st.accountID
 		}
 		p.mu.Unlock()
 	}
 	if native == "" {
 		return map[string]any{"path": filepath.Join(p.dir, "empty-"+s.ID+".jsonl")}, nil
 	}
-	return map[string]any{"path": TranscriptPath(p.appDataDir, native)}, nil
+	accountID := stateAccount
+	if s.Provider != nil {
+		if id, err := accountIDOf(s.Provider); err == nil {
+			accountID = id
+		}
+	}
+	tp := TranscriptPath(p.accountDataDir(accountID), native)
+	if _, err := os.Stat(tp); err == nil {
+		return map[string]any{"path": tp}, nil
+	}
+	// Match vandra agy-acp: read transcripts by native ID even when the caller
+	// omits provider or after a cross-account transfer.
+	if accountID != "" {
+		if def := TranscriptPath(p.appDataDir, native); def != "" {
+			if _, err := os.Stat(def); err == nil {
+				return map[string]any{"path": def}, nil
+			}
+		}
+	}
+	if p.dir != "" {
+		if entries, err := os.ReadDir(filepath.Join(p.dir, "accounts")); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() || !validAccountID(e.Name()) {
+					continue
+				}
+				cand := TranscriptPath(p.accountDataDir(e.Name()), native)
+				if _, err := os.Stat(cand); err == nil {
+					return map[string]any{"path": cand}, nil
+				}
+			}
+		}
+	}
+	return map[string]any{"path": tp}, nil
 }
 
 func (p *Plugin) handleRead(params json.RawMessage) (any, error) {
@@ -1158,6 +1297,27 @@ func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) erro
 	if err := rpc.Decode(params, &in); err != nil {
 		return err
 	}
+	accountID, err := accountIDOf(in.Session.Provider)
+	if err != nil {
+		return err
+	}
+	var acctLock *os.File
+	if accountID != "" {
+		var ready bool
+		acctLock, ready, err = p.beginAccountRead(ctx, accountID, false)
+		if err != nil {
+			return err
+		}
+		defer releaseAccount(acctLock)
+		if !ready {
+			return &rpc.KindError{
+				Kind:      "oauth_expired",
+				Message:   "Antigravity account is signed out",
+				SignedOut: false,
+			}
+		}
+	}
+
 	st, err := p.ensureTerminal(ctx, in.Session, 120, 40, herdr.Display{})
 	if err != nil {
 		return err
@@ -1383,9 +1543,10 @@ func (p *Plugin) handleProcesses(ctx context.Context) (any, error) {
 		}
 		idle := t.Status != nil && (t.Status.State == "idle" || t.Status.State == "done")
 		procs = append(procs, map[string]any{
-			"id":   sid,
-			"pid":  t.PID,
-			"idle": idle,
+			"id":       sid,
+			"pid":      t.PID,
+			"provider": t.Labels[labelAccount],
+			"idle":     idle,
 		})
 	}
 	return map[string]any{"processes": procs}, nil

@@ -287,9 +287,6 @@ func writeBrokerResponse(c net.Conn, resp brokerResponse) {
 // plugin automatically load vandra-agy-plugin mcp-shim without affecting
 // standalone agy sessions.
 func EnsureAGYPluginConfig(selfBinary string) error {
-	if selfBinary == "" {
-		return errors.New("empty plugin binary path")
-	}
 	geminiDir := os.Getenv("ANTIGRAVITY_GEMINI_DIR")
 	if geminiDir == "" {
 		home, err := os.UserHomeDir()
@@ -297,6 +294,18 @@ func EnsureAGYPluginConfig(selfBinary string) error {
 			return fmt.Errorf("resolve home dir: %w", err)
 		}
 		geminiDir = filepath.Join(home, ".gemini")
+	}
+	return EnsureAGYPluginConfigAt(geminiDir, selfBinary)
+}
+
+// EnsureAGYPluginConfigAt installs the env-gated vandra-bridge MCP plugin under
+// <geminiDir>/config/plugins/vandra-bridge for an isolated account home.
+func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
+	if selfBinary == "" {
+		return errors.New("empty plugin binary path")
+	}
+	if geminiDir == "" {
+		return errors.New("empty gemini directory")
 	}
 	pluginDir := filepath.Join(geminiDir, "config", "plugins", "vandra-bridge")
 	if err := os.MkdirAll(pluginDir, 0o700); err != nil {
