@@ -220,7 +220,7 @@ func TestAnalyzeScreenStatesAndApprovalDialog(t *testing.T) {
 		t.Fatalf("bypass argv = %q", argvBypass)
 	}
 	argvDefault := strings.Join(buildAgyArgv("agy", "/tmp/a.log", sessionRef{Permission: "default"}), " ")
-	if strings.Contains(argvDefault, "--mode ") || strings.Contains(argvDefault, "--dangerously-skip-permissions") {
+	if !strings.Contains(argvDefault, "--mode plan") || strings.Contains(argvDefault, "--dangerously-skip-permissions") {
 		t.Fatalf("default argv = %q", argvDefault)
 	}
 	argvPlan := strings.Join(buildAgyArgv("agy", "/tmp/a.log", sessionRef{Permission: "plan"}), " ")

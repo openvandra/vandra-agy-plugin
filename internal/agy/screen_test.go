@@ -559,3 +559,241 @@ func TestAskDialogKeystrokeExecution(t *testing.T) {
 		t.Fatalf("write-in calls = %+v", got)
 	}
 }
+
+func TestPermissionModeJumpsAndBypassBoundary(t *testing.T) {
+	oldPoll, oldSettle, oldChange := permPollStep, permSettleWait, permChangeWait
+	permPollStep, permSettleWait, permChangeWait = 5*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() {
+		permPollStep, permSettleWait, permChangeWait = oldPoll, oldSettle, oldChange
+	})
+
+	sockDir, err := os.MkdirTemp("/tmp", "hc-perm-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "hc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	// Simulate real AGY 1.6.4 shift+tab cycle: auto -> plan -> default -> accept-edits -> auto
+	// with a 15ms redraw delay so premature re-reads would overshoot without settling.
+	cycle := []string{"auto", "plan", "default", "accept-edits"}
+	footerFor := func(mode string) string {
+		if mode == "default" {
+			return "? for shortcuts                                 Gemini Neon · high"
+		}
+		return "? for shortcuts                         " + mode + " · Gemini Neon · high"
+	}
+
+	var mu sync.Mutex
+	curIdx := 0
+	liveTerms := map[string][]string{}
+	killed := []string{}
+	spawnedArgvs := [][]string{}
+	shiftTabs := 0
+	seq := 0
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				br := bufio.NewReader(conn)
+				line, err := br.ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     int64          `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+				writeRes := func(res any) {
+					b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+					_, _ = conn.Write(append(b, '\n'))
+				}
+				switch req.Method {
+				case "terminal.list":
+					writeRes(map[string]any{"terminals": []any{}})
+				case "terminal.run":
+					var argv []string
+					for _, a := range req.Params["argv"].([]any) {
+						argv = append(argv, a.(string))
+					}
+					mu.Lock()
+					seq++
+					addr := "t" + string(rune('0'+seq))
+					liveTerms[addr] = argv
+					spawnedArgvs = append(spawnedArgvs, argv)
+					curIdx = 0 // AGY starts in auto unless --mode overrides
+					for i, a := range argv {
+						if a == "--mode" && i+1 < len(argv) {
+							for ci, cm := range cycle {
+								if cm == argv[i+1] {
+									curIdx = ci
+								}
+							}
+						}
+					}
+					mu.Unlock()
+					writeRes(map[string]any{"address": addr, "pid": 100 + seq, "state": "live", "argv": argv})
+				case "terminal.get":
+					addr := req.Params["terminal"].(string)
+					mu.Lock()
+					argv, ok := liveTerms[addr]
+					mu.Unlock()
+					if !ok {
+						writeRes(map[string]any{"address": addr, "state": "finished"})
+					} else {
+						writeRes(map[string]any{"address": addr, "state": "live", "argv": argv})
+					}
+				case "terminal.read":
+					mu.Lock()
+					mode := cycle[curIdx]
+					mu.Unlock()
+					writeRes(map[string]any{"text": "────\n> \n────\n" + footerFor(mode)})
+				case "terminal.keys":
+					ks := req.Params["keys"].([]any)
+					if len(ks) == 1 && ks[0].(string) == "shift+tab" {
+						// Simulate async 15ms redraw after shift+tab.
+						go func() {
+							time.Sleep(15 * time.Millisecond)
+							mu.Lock()
+							curIdx = (curIdx + 1) % len(cycle)
+							shiftTabs++
+							mu.Unlock()
+						}()
+					}
+					writeRes(map[string]any{})
+				case "terminal.kill":
+					addr := req.Params["terminal"].(string)
+					mu.Lock()
+					delete(liveTerms, addr)
+					killed = append(killed, addr)
+					mu.Unlock()
+					writeRes(map[string]any{})
+				default:
+					writeRes(map[string]any{})
+				}
+			}(c)
+		}
+	}()
+
+	p := New(herdr.NewClient(sock, ""), "")
+	p.dir = t.TempDir()
+	p.program = "agy"
+	if err := os.MkdirAll(filepath.Join(p.dir, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// 1. Launch in accept-edits and verify all 16 pairwise non-bypass jumps.
+	s := sessionRef{ID: "s1", Cwd: t.TempDir(), Permission: "accept-edits", Native: "conv-123"}
+	st, err := p.ensureTerminal(ctx, s, 100, 32, herdr.Display{})
+	if err != nil || st.launchedBypass {
+		t.Fatalf("ensureTerminal = (%+v, %v)", st, err)
+	}
+
+	jumps := []string{
+		"plan", "accept-edits", "default", "auto",
+		"default", "plan", "auto", "accept-edits",
+		"plan", "default", "accept-edits", "auto",
+		"accept-edits", "default", "plan", "auto",
+	}
+	for _, want := range jumps {
+		params, _ := json.Marshal(sessionRef{ID: "s1", Permission: want})
+		if err := p.handleSetPermission(ctx, params); err != nil {
+			t.Fatalf("set-permission %s: %v", want, err)
+		}
+		mu.Lock()
+		got := cycle[curIdx]
+		mu.Unlock()
+		if got != want {
+			t.Fatalf("jump to %s landed on %s", want, got)
+		}
+	}
+
+	// 2. Concurrent rapid jumps serialize cleanly and land on the final requested mode.
+	var wg sync.WaitGroup
+	for _, want := range []string{"plan", "accept-edits", "default"} {
+		wg.Add(1)
+		params, _ := json.Marshal(sessionRef{ID: "s1", Permission: want})
+		go func(b json.RawMessage) {
+			defer wg.Done()
+			_ = p.handleSetPermission(ctx, b)
+		}(params)
+		time.Sleep(3 * time.Millisecond)
+	}
+	wg.Wait()
+	// Final state must be one of the valid modes and after settling matches st.permission.
+	paramsFinal, _ := json.Marshal(sessionRef{ID: "s1", Permission: "plan"})
+	if err := p.handleSetPermission(ctx, paramsFinal); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if got := cycle[curIdx]; got != "plan" {
+		mu.Unlock()
+		t.Fatalf("post-burst mode = %s, want plan", got)
+	}
+	tabsBeforeTurn := shiftTabs
+	mu.Unlock()
+
+	// 3. Mid-turn permission change must NOT send shift+tab or kill the active terminal.
+	p.mu.Lock()
+	st.turning = true
+	p.mu.Unlock()
+	paramsMid, _ := json.Marshal(sessionRef{ID: "s1", Permission: "bypass"})
+	if err := p.handleSetPermission(ctx, paramsMid); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if shiftTabs != tabsBeforeTurn || len(killed) != 0 {
+		mu.Unlock()
+		t.Fatalf("mid-turn permission disturbed terminal: tabs=%d/%d killed=%v", shiftTabs, tabsBeforeTurn, killed)
+	}
+	mu.Unlock()
+	p.mu.Lock()
+	st.turning = false
+	p.mu.Unlock()
+
+	// 4. Upgrade non-bypass -> bypass restarts terminal with --conversation conv-123 and --dangerously-skip-permissions.
+	stUp, err := p.ensureTerminal(ctx, sessionRef{ID: "s1", Cwd: s.Cwd, Permission: "bypass"}, 100, 32, herdr.Display{})
+	if err != nil || !stUp.launchedBypass {
+		t.Fatalf("upgrade to bypass = (%+v, %v)", stUp, err)
+	}
+	mu.Lock()
+	lastArgv := strings.Join(spawnedArgvs[len(spawnedArgvs)-1], " ")
+	killedCount := len(killed)
+	mu.Unlock()
+	if killedCount != 1 || !strings.Contains(lastArgv, "--dangerously-skip-permissions") || !strings.Contains(lastArgv, "--conversation conv-123") {
+		t.Fatalf("upgrade respawn argv=%q killed=%d", lastArgv, killedCount)
+	}
+
+	// 5. Downgrade bypass -> default while idle kills sticky bypass terminal; next ensureTerminal respawns cleanly WITHOUT --dangerously-skip-permissions.
+	paramsDown, _ := json.Marshal(sessionRef{ID: "s1", Permission: "default"})
+	if err := p.handleSetPermission(ctx, paramsDown); err != nil {
+		t.Fatal(err)
+	}
+	stDown, err := p.ensureTerminal(ctx, sessionRef{ID: "s1", Cwd: s.Cwd, Permission: "default"}, 100, 32, herdr.Display{})
+	if err != nil || stDown.launchedBypass {
+		t.Fatalf("downgrade to default = (%+v, %v)", stDown, err)
+	}
+	mu.Lock()
+	downArgv := strings.Join(spawnedArgvs[len(spawnedArgvs)-1], " ")
+	killedCount = len(killed)
+	mu.Unlock()
+	if killedCount != 2 || strings.Contains(downArgv, "--dangerously-skip-permissions") || !strings.Contains(downArgv, "--conversation conv-123") {
+		t.Fatalf("downgrade respawn argv=%q killed=%d", downArgv, killedCount)
+	}
+}

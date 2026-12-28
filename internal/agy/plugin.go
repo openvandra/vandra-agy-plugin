@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,15 +41,18 @@ type sessionRef struct {
 }
 
 type sessionState struct {
-	id         string
-	cwd        string
-	termAddr   string
-	native     string
-	logPath    string
-	permission string
-	model      string
-	effort     string
-	mcpToken   string
+	id             string
+	cwd            string
+	termAddr       string
+	native         string
+	logPath        string
+	permission     string
+	launchedBypass bool
+	turning        bool
+	model          string
+	effort         string
+	mcpToken       string
+	permMu         sync.Mutex
 }
 
 // Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by herdr-core.
@@ -302,10 +306,40 @@ func findAgy(extraPath []string) string {
 func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows int, display herdr.Display) (*sessionState, error) {
 	p.mu.Lock()
 	existing := p.sessions[s.ID]
+	var savedNative string
+	if existing != nil {
+		savedNative = existing.native
+	}
 	p.mu.Unlock()
+
+	wantPerm := s.Permission
+	if wantPerm == "" && existing != nil && existing.permission != "" {
+		wantPerm = existing.permission
+	}
 
 	if existing != nil && existing.termAddr != "" {
 		if t, err := p.herdr.Get(ctx, existing.termAddr); err == nil && t.State == "live" {
+			// Crossing the --dangerously-skip-permissions boundary requires
+			// restarting agy with --conversation <native>, because that flag is
+			// sticky for the entire process lifetime even after shift+tab.
+			if wantPerm != "" && (wantPerm == "bypass") != existing.launchedBypass {
+				existing.permMu.Lock()
+				p.mu.Lock()
+				isTurning := existing.turning
+				p.mu.Unlock()
+				if !isTurning {
+					if nat := p.discoverNativeID(existing); nat != "" {
+						savedNative = nat
+					}
+					_ = p.herdr.Kill(ctx, existing.termAddr)
+					p.mu.Lock()
+					existing.termAddr = ""
+					p.mu.Unlock()
+					existing.permMu.Unlock()
+					goto spawnFresh
+				}
+				existing.permMu.Unlock()
+			}
 			return existing, nil
 		}
 	}
@@ -313,30 +347,44 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 	// Re-discover an existing live terminal kept by herdr-core across Node restarts.
 	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil && len(terms) > 0 {
 		t := terms[0]
-		st := &sessionState{
-			id:         s.ID,
-			cwd:        s.Cwd,
-			termAddr:   t.Address,
-			native:     s.Native,
-			logPath:    filepath.Join(p.dir, "logs", s.ID+".log"),
-			permission: s.Permission,
-			model:      s.Model,
-			effort:     s.Effort,
+		launchedBypass := slices.Contains(t.Argv, "--dangerously-skip-permissions")
+		if wantPerm != "" && (wantPerm == "bypass") != launchedBypass {
+			_ = p.herdr.Kill(ctx, t.Address)
+		} else {
+			st := &sessionState{
+				id:             s.ID,
+				cwd:            s.Cwd,
+				termAddr:       t.Address,
+				native:         s.Native,
+				logPath:        filepath.Join(p.dir, "logs", s.ID+".log"),
+				permission:     s.Permission,
+				launchedBypass: launchedBypass,
+				model:          s.Model,
+				effort:         s.Effort,
+			}
+			if st.native == "" {
+				st.native = savedNative
+			}
+			if p.broker != nil {
+				st.mcpToken = p.broker.RegisterSession(s.ID, s.Tools)
+			}
+			p.mu.Lock()
+			p.sessions[s.ID] = st
+			p.mu.Unlock()
+			return st, nil
 		}
-		if p.broker != nil {
-			st.mcpToken = p.broker.RegisterSession(s.ID, s.Tools)
-		}
-		p.mu.Lock()
-		p.sessions[s.ID] = st
-		p.mu.Unlock()
-		return st, nil
 	}
 
+spawnFresh:
+	if s.Native == "" && savedNative != "" {
+		s.Native = savedNative
+	}
 	logPath := filepath.Join(p.dir, "logs", s.ID+".log")
-	mode := s.Permission
+	mode := wantPerm
 	if mode == "" {
 		mode = "accept-edits"
 	}
+	s.Permission = mode
 	argv := buildAgyArgv(p.program, logPath, s)
 
 	env := map[string]string{}
@@ -372,15 +420,16 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 		return nil, err
 	}
 	st := &sessionState{
-		id:         s.ID,
-		cwd:        s.Cwd,
-		termAddr:   term.Address,
-		native:     s.Native,
-		logPath:    logPath,
-		permission: mode,
-		model:      s.Model,
-		effort:     s.Effort,
-		mcpToken:   token,
+		id:             s.ID,
+		cwd:            s.Cwd,
+		termAddr:       term.Address,
+		native:         s.Native,
+		logPath:        logPath,
+		permission:     mode,
+		launchedBypass: mode == "bypass",
+		model:          s.Model,
+		effort:         s.Effort,
+		mcpToken:       token,
 	}
 	p.mu.Lock()
 	p.sessions[s.ID] = st
@@ -423,6 +472,14 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
+	st.turning = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		st.turning = false
+		p.mu.Unlock()
+	}()
 
 	// Bind Vandra MCP tools callback for the lifetime of this turn.
 	if p.broker != nil {
@@ -469,7 +526,7 @@ readyLoop:
 						}
 					}
 				}
-			} else if (ss.InputBox || ss.Idle) && !blocked {
+			} else if (ss.InputBox || ss.Idle) && !blocked && ParseCurrentMode(screen) != "" {
 				break readyLoop
 			}
 		}
@@ -495,14 +552,19 @@ readyLoop:
 	}
 	wantPerm := in.Session.Permission
 	if wantPerm == "" {
+		p.mu.Lock()
 		wantPerm = st.permission
+		p.mu.Unlock()
 	}
 	if wantPerm != "" && wantPerm != "bypass" {
-		_ = p.applyLivePermission(ctx, st.termAddr, wantPerm)
+		_ = p.applyLivePermission(ctx, st, wantPerm)
+		p.mu.Lock()
 		st.permission = wantPerm
-	} else if in.Session.Permission != "" && in.Session.Permission != st.permission {
-		_ = p.applyLivePermission(ctx, st.termAddr, in.Session.Permission)
-		st.permission = in.Session.Permission
+		p.mu.Unlock()
+	} else if wantPerm == "bypass" {
+		p.mu.Lock()
+		st.permission = wantPerm
+		p.mu.Unlock()
 	}
 	_ = p.conn.Call(ctx, "output/applied", map[string]any{"out": in.Out}, nil)
 
@@ -1100,6 +1162,14 @@ func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) erro
 	if err != nil {
 		return err
 	}
+	p.mu.Lock()
+	st.turning = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		st.turning = false
+		p.mu.Unlock()
+	}()
 	cmd := "/compact"
 	if s := strings.TrimSpace(in.Instructions); s != "" {
 		cmd += " " + s
@@ -1112,57 +1182,131 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 	if err := rpc.Decode(params, &s); err != nil {
 		return err
 	}
-	p.mu.Lock()
-	st := p.sessions[s.ID]
-	if st != nil {
-		st.permission = s.Permission
-	}
-	p.mu.Unlock()
-	if st == nil || st.termAddr == "" || s.Permission == "" {
+	if s.Permission == "" {
 		return nil
 	}
-	return p.applyLivePermission(ctx, st.termAddr, s.Permission)
+	p.mu.Lock()
+	st := p.sessions[s.ID]
+	if st == nil {
+		p.mu.Unlock()
+		return nil
+	}
+	st.permission = s.Permission
+	turning := st.turning
+	termAddr := st.termAddr
+	needRestart := (s.Permission == "bypass") != st.launchedBypass
+	p.mu.Unlock()
+
+	// Never interrupt an active turn or dialog; the next turn will reconcile
+	// both bypass restarts and shift+tab mode transitions before sending.
+	if turning || termAddr == "" {
+		return nil
+	}
+	if needRestart {
+		st.permMu.Lock()
+		defer st.permMu.Unlock()
+		p.mu.Lock()
+		stillIdle := !st.turning && st.termAddr != ""
+		stillMismatch := (st.permission == "bypass") != st.launchedBypass
+		addr := st.termAddr
+		p.mu.Unlock()
+		if !stillIdle || !stillMismatch {
+			return nil
+		}
+		// Preserve discovered conversation ID so the next turn/attach resumes
+		// seamlessly with --conversation <native> and the new bypass flag.
+		_ = p.discoverNativeID(st)
+		_ = p.herdr.Kill(ctx, addr)
+		p.mu.Lock()
+		if st.termAddr == addr {
+			st.termAddr = ""
+			st.launchedBypass = false
+		}
+		p.mu.Unlock()
+		return nil
+	}
+	return p.applyLivePermission(ctx, st, s.Permission)
 }
 
-func (p *Plugin) applyLivePermission(ctx context.Context, termAddr, perm string) error {
-	target := perm
-	if target == "bypass" {
-		// --dangerously-skip-permissions is launch-time only; cycle AGY to auto
-		// mid-session while Vandra's Dangerous auto-approves remaining prompts.
-		target = "auto"
-	}
-	switch target {
+var (
+	permPollStep   = 50 * time.Millisecond
+	permSettleWait = 80 * time.Millisecond
+	permChangeWait = time.Second
+)
+
+func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm string) error {
+	switch perm {
 	case "plan", "default", "accept-edits", "auto":
 	default:
 		return nil
 	}
+	st.permMu.Lock()
+	defer st.permMu.Unlock()
+
+	p.mu.Lock()
+	termAddr := st.termAddr
+	p.mu.Unlock()
+	if termAddr == "" {
+		return nil
+	}
+
 	// AGY 1.6+ cycles execution modes with shift+tab (auto -> plan -> default ->
-	// accept-edits -> auto) and has no /mode slash command.
-	for step := 0; step < 5; step++ {
+	// accept-edits -> auto) and has no /mode slash command. Wait for each
+	// shift+tab to visibly change the status bar before pressing again so rapid
+	// jumps never overshoot.
+	for step := 0; step < 8; step++ {
+		// Abort early if a newer set-permission call superseded this target.
+		p.mu.Lock()
+		latest := st.permission
+		p.mu.Unlock()
+		if latest != "" && latest != perm {
+			return nil
+		}
+
 		screen, err := p.herdr.Read(ctx, termAddr, 0)
 		if err != nil {
 			return err
 		}
 		cur := ParseCurrentMode(screen)
-		if cur == target {
-			return nil
-		}
-		if cur == "" && step == 0 {
-			// Screen not ready yet (e.g., dialog or startup); wait briefly once.
+		if cur == "" {
 			select {
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(150 * time.Millisecond):
 			case <-ctx.Done():
 				return context.Cause(ctx)
+			}
+			continue
+		}
+		if cur == perm {
+			// Verify the mode is stable (guards against AGY's brief startup
+			// default -> auto transition right after trust confirmation).
+			select {
+			case <-time.After(permSettleWait):
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+			if again, err := p.herdr.Read(ctx, termAddr, 0); err == nil && ParseCurrentMode(again) == perm {
+				return nil
 			}
 			continue
 		}
 		if err := p.herdr.Keys(ctx, termAddr, "shift+tab"); err != nil {
 			return err
 		}
-		select {
-		case <-time.After(250 * time.Millisecond):
-		case <-ctx.Done():
-			return context.Cause(ctx)
+		// Poll until AGY actually repaints a different mode (up to permChangeWait).
+		deadline := time.Now().Add(permChangeWait)
+		for time.Now().Before(deadline) {
+			select {
+			case <-time.After(permPollStep):
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+			nextScr, err := p.herdr.Read(ctx, termAddr, 0)
+			if err != nil {
+				return err
+			}
+			if next := ParseCurrentMode(nextScr); next != "" && next != cur {
+				break
+			}
 		}
 	}
 	return nil
@@ -1174,7 +1318,11 @@ func buildAgyArgv(program, logPath string, s sessionRef) []string {
 	case "bypass":
 		argv = append(argv, "--dangerously-skip-permissions")
 	case "default":
-		// Omit --mode so AGY runs in its default ask mode.
+		// AGY 1.6+ omits a --mode default flag and defaults to auto when --mode
+		// is omitted. Start safely in plan mode (1 shift+tab before default) so
+		// applyLivePermission transitions deterministically plan -> default
+		// without racing AGY's async startup default -> auto switch.
+		argv = append(argv, "--mode", "plan")
 	case "plan", "accept-edits", "auto":
 		argv = append(argv, "--mode", s.Permission)
 	default:
