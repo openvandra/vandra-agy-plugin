@@ -6,9 +6,12 @@ package rex
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -169,22 +172,26 @@ func (c *Client) execRex(ctx context.Context, stdin []byte, args ...string) ([]b
 	return stdout.Bytes(), nil
 }
 
+var labelEscaper = strings.NewReplacer("%", "%25", ":", "%3A")
+
 // encodeLabel encodes Vandra session/agent/account labels (and whether the
 // terminal was launched with --dangerously-skip-permissions) into a Rex session
 // or block label so sessions can be rediscovered safely after plugin restarts.
+// Components percent-escape '%' and ':' so colons round-trip reversibly.
 func encodeLabel(labels map[string]string, bypass bool) string {
 	sid := labels["vandra_session"]
 	if sid == "" {
 		sid = "session"
 	}
-	acct := labels["vandra_account"]
+	encSID := labelEscaper.Replace(sid)
+	encAcct := labelEscaper.Replace(labels["vandra_account"])
 	if bypass {
-		return labelPrefix + sid + ":" + acct + ":bypass"
+		return labelPrefix + encSID + ":" + encAcct + ":bypass"
 	}
-	if acct != "" {
-		return labelPrefix + sid + ":" + acct
+	if encAcct != "" {
+		return labelPrefix + encSID + ":" + encAcct
 	}
-	return labelPrefix + sid
+	return labelPrefix + encSID
 }
 
 // decodeLabel reconstructs Vandra labels and launch bypass state from a Rex
@@ -195,13 +202,20 @@ func decodeLabel(label string) (labels map[string]string, bypass bool, ok bool) 
 		return nil, false, false
 	}
 	parts := strings.Split(rest, ":")
-	sid := parts[0]
-	if sid == "" {
+	if parts[0] == "" {
+		return nil, false, false
+	}
+	sid, err := url.PathUnescape(parts[0])
+	if err != nil || sid == "" {
 		return nil, false, false
 	}
 	var acct string
-	if len(parts) >= 2 {
-		acct = parts[1]
+	if len(parts) >= 2 && parts[1] != "" {
+		if a, err := url.PathUnescape(parts[1]); err == nil {
+			acct = a
+		} else {
+			acct = parts[1]
+		}
 	}
 	if len(parts) >= 3 && parts[2] == "bypass" {
 		bypass = true
@@ -259,7 +273,8 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		sessionID = c.opts.Session
 	}
 	if blockID == "" && sessionID != "" {
-		// Resolve the initial block created inside the new session.
+		// Resolve the created block: in a brand-new dedicated session accept
+		// the sole initial block; in a shared session require an exact label match.
 		bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json")
 		if bErr != nil {
 			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, bErr)
@@ -268,10 +283,20 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		if pErr != nil {
 			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, pErr)
 		}
-		if len(blocks) > 0 {
+		if dedicated && len(blocks) == 1 {
 			blockID = blocks[0].blockID()
 			if pid == 0 {
 				pid = blocks[0].PID
+			}
+		} else {
+			for i := len(blocks) - 1; i >= 0; i-- {
+				if blocks[i].Label == label {
+					blockID = blocks[i].blockID()
+					if pid == 0 {
+						pid = blocks[i].PID
+					}
+					break
+				}
 			}
 		}
 	}
@@ -876,12 +901,19 @@ func (c *Client) Kill(ctx context.Context, terminal string) error {
 	return nil
 }
 
+// blockStagePrefix returns an unambiguous fixed-length directory prefix for a
+// terminal block ID so sibling IDs (such as "blk-1" and "blk-1-2") never collide.
+func blockStagePrefix(terminal string) string {
+	sum := sha256.Sum256([]byte(terminal))
+	return "b-" + hex.EncodeToString(sum[:8]) + "-"
+}
+
 func (c *Client) cleanupPersistedPutDirs(terminal string) {
 	rootDir, err := c.existingPutRoot()
 	if err != nil || rootDir == "" {
 		return
 	}
-	prefix := sanitizeDirToken(terminal) + "-"
+	prefix := blockStagePrefix(terminal)
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
 		return
@@ -969,7 +1001,7 @@ func (c *Client) Put(_ context.Context, terminal, name string, data []byte) (str
 	if err != nil {
 		return "", err
 	}
-	subDir, err := os.MkdirTemp(rootDir, sanitizeDirToken(terminal)+"-*")
+	subDir, err := os.MkdirTemp(rootDir, blockStagePrefix(terminal)+"*")
 	if err != nil {
 		return "", err
 	}
