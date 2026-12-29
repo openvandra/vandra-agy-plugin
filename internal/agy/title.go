@@ -167,6 +167,22 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 	matchedLive := false
 	convLive := false
 
+	// Snapshot active sessions for conv before listing so a session started
+	// concurrently while List is in flight is never marked closed.
+	var preAddrs map[*sessionState]string
+	if conv != "" {
+		p.mu.Lock()
+		for _, st := range p.sessions {
+			if st.native == conv && st.termAddr != "" && !st.termClosed {
+				if preAddrs == nil {
+					preAddrs = make(map[*sessionState]string)
+				}
+				preAddrs[st] = st.termAddr
+			}
+		}
+		p.mu.Unlock()
+	}
+
 	// 1. Check live herdr-core terminals by PID and/or conversation for instant OSC 7501 title.
 	if p.herdr != nil && (in.PID > 0 || conv != "") {
 		if terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag}); err == nil {
@@ -222,12 +238,20 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 	if conv != "" {
 		p.mu.Lock()
 		if listedLive && !convLive {
-			delete(p.titles, conv)
+			newerLive := false
 			for _, st := range p.sessions {
-				if st.native == conv {
-					st.termClosed = true
-					st.title = ""
+				if st.native != conv || st.termAddr == "" || st.termClosed {
+					continue
 				}
+				if preAddr, existed := preAddrs[st]; !existed || preAddr != st.termAddr {
+					newerLive = true
+					continue
+				}
+				st.termClosed = true
+				st.title = ""
+			}
+			if !newerLive {
+				delete(p.titles, conv)
 			}
 		}
 		if accountID == "" {
