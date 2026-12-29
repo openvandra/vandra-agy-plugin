@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -166,35 +167,53 @@ func (c *Client) execRex(ctx context.Context, stdin []byte, args ...string) ([]b
 	return stdout.Bytes(), nil
 }
 
-// encodeLabel encodes Vandra session/agent/account labels into a Rex session
-// or block label so sessions can be rediscovered cleanly after plugin restarts.
-func encodeLabel(labels map[string]string) string {
+// encodeLabel encodes Vandra session/agent/account labels (and whether the
+// terminal was launched with --dangerously-skip-permissions) into a Rex session
+// or block label so sessions can be rediscovered safely after plugin restarts.
+func encodeLabel(labels map[string]string, bypass bool) string {
 	sid := labels["vandra_session"]
 	if sid == "" {
-		return labelPrefix + "session"
+		sid = "session"
 	}
 	acct := labels["vandra_account"]
+	if bypass {
+		return labelPrefix + sid + ":" + acct + ":bypass"
+	}
 	if acct != "" {
 		return labelPrefix + sid + ":" + acct
 	}
 	return labelPrefix + sid
 }
 
-// decodeLabel reconstructs Vandra labels from a Rex session/block label.
-func decodeLabel(label string) (map[string]string, bool) {
+// decodeLabel reconstructs Vandra labels and launch bypass state from a Rex
+// session or block label.
+func decodeLabel(label string) (labels map[string]string, bypass bool, ok bool) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(label), labelPrefix)
 	if !ok || rest == "" {
-		return nil, false
+		return nil, false, false
 	}
-	sid, acct, _ := strings.Cut(rest, ":")
+	parts := strings.Split(rest, ":")
+	sid := parts[0]
 	if sid == "" {
-		return nil, false
+		return nil, false, false
+	}
+	var acct string
+	if len(parts) >= 2 {
+		acct = parts[1]
+	}
+	if len(parts) >= 3 && parts[2] == "bypass" {
+		bypass = true
 	}
 	return map[string]string{
 		"vandra_agent":   "agy",
 		"vandra_session": sid,
 		"vandra_account": acct,
-	}, true
+	}, bypass, true
+}
+
+func isDefaultUnlabeledBlock(label string) bool {
+	t := strings.TrimSpace(label)
+	return t == "" || strings.EqualFold(t, "shell")
 }
 
 // Run starts agy in a new Rex session (or shared Rex session block) and returns
@@ -203,7 +222,8 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 	if len(opts.Argv) == 0 {
 		return herdr.Terminal{}, errors.New("rex: empty argv")
 	}
-	label := encodeLabel(opts.Labels)
+	bypass := slices.Contains(opts.Argv, "--dangerously-skip-permissions")
+	label := encodeLabel(opts.Labels, bypass)
 	var args []string
 	dedicated := c.opts.Session == ""
 	if dedicated {
@@ -394,7 +414,7 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 				continue
 			}
 			if wantAgy {
-				if _, ok := decodeLabel(sess.Label); !ok && !c.hasKnownSession(sid) {
+				if _, _, ok := decodeLabel(sess.Label); !ok && !c.hasKnownSession(sid) {
 					continue
 				}
 			}
@@ -409,11 +429,22 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 			if pErr != nil {
 				return nil, pErr
 			}
+			hasLabeledBlock := false
+			for _, blk := range blocks {
+				if _, _, ok := decodeLabel(blk.Label); ok {
+					hasLabeledBlock = true
+					break
+				}
+			}
 			for i := range blocks {
 				if blocks[i].SessionID == "" {
 					blocks[i].SessionID = sid
 				}
-				if blocks[i].SessionLabel == "" {
+				// Only inherit the session label for the owned AGY block, never
+				// for extra user-added panes inside a dedicated Rex session.
+				_, _, blockOwned := decodeLabel(blocks[i].Label)
+				soleInitial := !hasLabeledBlock && len(blocks) == 1 && isDefaultUnlabeledBlock(blocks[i].Label)
+				if blocks[i].SessionLabel == "" && (blockOwned || soleInitial) {
 					blocks[i].SessionLabel = sess.Label
 				}
 			}
@@ -453,6 +484,11 @@ func (c *Client) rememberDiscoveredBlock(b rexBlock) {
 	if addr == "" || b.SessionID == "" {
 		return
 	}
+	_, _, blockOwned := decodeLabel(b.Label)
+	_, _, sessionOwned := decodeLabel(b.SessionLabel)
+	if !blockOwned && !(isDefaultUnlabeledBlock(b.Label) && sessionOwned) {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m, ok := c.meta[addr]; ok {
@@ -461,10 +497,9 @@ func (c *Client) rememberDiscoveredBlock(b rexBlock) {
 		}
 		return
 	}
-	_, isDedicated := decodeLabel(b.SessionLabel)
 	c.meta[addr] = &blockMeta{
 		sessionID:        b.SessionID,
-		dedicatedSession: isDedicated && c.opts.Session == "",
+		dedicatedSession: sessionOwned && c.opts.Session == "",
 	}
 }
 
@@ -776,24 +811,41 @@ func (c *Client) Interrupt(ctx context.Context, terminal string, _ float64) erro
 }
 
 // Kill closes the Rex block (and its dedicated Rex session when owned by Vandra).
+// Metadata and staged Put files are retained if Rex fails to close a live block
+// so attachments remain accessible and callers can retry cleanly.
 func (c *Client) Kill(ctx context.Context, terminal string) error {
 	c.mu.Lock()
-	m := c.meta[terminal]
+	var dedicated bool
+	var sessionID string
+	if m := c.meta[terminal]; m != nil {
+		dedicated = m.dedicatedSession
+		sessionID = m.sessionID
+	}
+	c.mu.Unlock()
+
+	var err error
+	if dedicated && sessionID != "" {
+		_, err = c.execRex(ctx, nil, "kill", sessionID)
+	} else {
+		_, err = c.execRex(ctx, nil, "block", "close", terminal)
+	}
+	if err != nil && !isRexNotFound(err) {
+		return err
+	}
+
+	c.mu.Lock()
 	delete(c.meta, terminal)
 	staged := c.putDirs[terminal]
 	delete(c.putDirs, terminal)
 	c.mu.Unlock()
 
-	var err error
-	if m != nil && m.dedicatedSession && m.sessionID != "" {
-		_, err = c.execRex(ctx, nil, "kill", m.sessionID)
-	} else {
-		_, err = c.execRex(ctx, nil, "block", "close", terminal)
-	}
 	for _, dir := range staged {
 		_ = os.RemoveAll(dir)
 	}
-	return err
+	if err != nil && isRexNotFound(err) {
+		return nil
+	}
+	return nil
 }
 
 func (c *Client) ensurePutRoot() (string, error) {
@@ -953,20 +1005,45 @@ func (b rexBlock) blockID() string {
 
 func (c *Client) blockToTerminal(b rexBlock) herdr.Terminal {
 	addr := b.blockID()
+
+	// Snapshot cached blockMeta fields while holding c.mu to avoid racing with Resize.
+	var (
+		hasMeta    bool
+		metaLabels map[string]string
+		metaArgv   []string
+		metaCwd    string
+		metaCols   int
+		metaRows   int
+	)
 	c.mu.Lock()
-	m := c.meta[addr]
+	if m := c.meta[addr]; m != nil {
+		hasMeta = true
+		if len(m.labels) > 0 {
+			metaLabels = make(map[string]string, len(m.labels))
+			for k, v := range m.labels {
+				metaLabels[k] = v
+			}
+		}
+		metaArgv = append([]string(nil), m.argv...)
+		metaCwd = m.cwd
+		metaCols = m.cols
+		metaRows = m.rows
+	}
 	c.mu.Unlock()
 
 	labels := map[string]string{}
-	if decoded, ok := decodeLabel(b.Label); ok {
+	var labelBypass bool
+	if decoded, bypass, ok := decodeLabel(b.Label); ok {
 		labels = decoded
-	} else if decoded, ok := decodeLabel(b.SessionLabel); ok {
-		labels = decoded
-	}
-	if m != nil {
-		for k, v := range m.labels {
-			labels[k] = v
+		labelBypass = bypass
+	} else if isDefaultUnlabeledBlock(b.Label) {
+		if decoded, bypass, ok := decodeLabel(b.SessionLabel); ok {
+			labels = decoded
+			labelBypass = bypass
 		}
+	}
+	for k, v := range metaLabels {
+		labels[k] = v
 	}
 
 	state := "live"
@@ -994,19 +1071,22 @@ func (c *Client) blockToTerminal(b rexBlock) herdr.Terminal {
 	argv := b.Argv
 	cwd := b.Cwd
 	cols, rows := b.Cols, b.Rows
-	if m != nil {
+	if hasMeta {
 		if len(argv) == 0 {
-			argv = append([]string(nil), m.argv...)
+			argv = metaArgv
 		}
 		if cwd == "" {
-			cwd = m.cwd
+			cwd = metaCwd
 		}
 		if cols <= 0 {
-			cols = m.cols
+			cols = metaCols
 		}
 		if rows <= 0 {
-			rows = m.rows
+			rows = metaRows
 		}
+	}
+	if len(argv) == 0 && labelBypass {
+		argv = []string{"agy", "--dangerously-skip-permissions"}
 	}
 	return herdr.Terminal{
 		Address:  addr,
