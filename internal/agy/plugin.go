@@ -60,10 +60,11 @@ type sessionState struct {
 	permMu         sync.Mutex
 }
 
-// Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by herdr-core.
+// Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by a
+// TerminalBackend (herdr-core by default, or Superlogical Rex).
 type Plugin struct {
 	conn       *rpc.Conn
-	herdr      *herdr.Client
+	backend    TerminalBackend
 	broker     *mcpshim.Broker
 	dir        string
 	program    string
@@ -89,13 +90,22 @@ type Plugin struct {
 	viewers    sync.Map // out -> *terminalViewer
 }
 
-// New constructs a Plugin. If hc is nil, a default herdr-core client is created.
+// New constructs a Plugin backed by herdr-core. If hc is nil, a default
+// herdr-core client is created.
 func New(hc *herdr.Client, selfBinary string) *Plugin {
 	if hc == nil {
 		hc = herdr.NewClient("", "")
 	}
+	return NewWithBackend(herdrBackend{Client: hc}, selfBinary)
+}
+
+// NewWithBackend constructs a Plugin using the provided TerminalBackend.
+func NewWithBackend(backend TerminalBackend, selfBinary string) *Plugin {
+	if backend == nil {
+		backend = herdrBackend{Client: herdr.NewClient("", "")}
+	}
 	return &Plugin{
-		herdr:      hc,
+		backend:    backend,
 		selfBinary: selfBinary,
 		appDataDir: AppDataDir(),
 		sessions:   make(map[string]*sessionState),
@@ -132,7 +142,7 @@ func (p *Plugin) Close() {
 	if len(addrs) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		for _, addr := range addrs {
-			_ = p.herdr.Kill(ctx, addr)
+			_ = p.backend.Kill(ctx, addr)
 		}
 		cancel()
 	}
@@ -380,7 +390,7 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 	}
 
 	if existing != nil && existing.termAddr != "" {
-		if t, err := p.herdr.Get(ctx, existing.termAddr); err == nil && t.State == "live" {
+		if t, err := p.backend.Get(ctx, existing.termAddr); err == nil && t.State == "live" {
 			// Switching accounts or crossing the --dangerously-skip-permissions
 			// boundary requires restarting agy with --conversation <native> in
 			// the target account's isolated HOME.
@@ -395,7 +405,7 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 					if nat := p.discoverNativeID(existing); nat != "" {
 						savedNative = nat
 					}
-					_ = p.herdr.Kill(ctx, existing.termAddr)
+					_ = p.backend.Kill(ctx, existing.termAddr)
 					p.mu.Lock()
 					existing.termAddr = ""
 					p.mu.Unlock()
@@ -412,12 +422,12 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 	}
 
 	// Re-discover an existing live terminal kept by herdr-core across Node restarts.
-	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil && len(terms) > 0 {
+	if terms, err := p.backend.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil && len(terms) > 0 {
 		t := terms[0]
 		launchedBypass := slices.Contains(t.Argv, "--dangerously-skip-permissions")
 		termAccount := t.Labels[labelAccount]
 		if termAccount != accountID || (wantPerm != "" && (wantPerm == "bypass") != launchedBypass) {
-			_ = p.herdr.Kill(ctx, t.Address)
+			_ = p.backend.Kill(ctx, t.Address)
 		} else {
 			st := &sessionState{
 				id:             s.ID,
@@ -503,7 +513,7 @@ spawnFresh:
 	if display != (herdr.Display{}) {
 		dispPtr = &display
 	}
-	term, err := p.herdr.Run(ctx, herdr.RunOptions{
+	term, err := p.backend.Run(ctx, herdr.RunOptions{
 		Argv:    argv,
 		Cwd:     s.Cwd,
 		Env:     env,
@@ -628,17 +638,17 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 	readyDialogSig := ""
 readyLoop:
 	for {
-		termInfo, gerr := p.herdr.Get(ctx, st.termAddr)
+		termInfo, gerr := p.backend.Get(ctx, st.termAddr)
 		if gerr == nil {
 			p.recordStatusTitle(st, st.native, termInfo.Status)
 		}
 		blocked := gerr == nil && termInfo.Status != nil && termInfo.Status.State == "blocked"
-		if screen, err := p.herdr.Read(ctx, st.termAddr, 0); err == nil {
+		if screen, err := p.backend.Read(ctx, st.termAddr, 0); err == nil {
 			ss := AnalyzeScreen(screen)
 			if ss.Dialog != nil {
 				if ss.Dialog.IsTrustPrompt && !trustSent {
 					trustSent = true
-					_ = p.herdr.Keys(ctx, st.termAddr, "enter")
+					_ = p.backend.Keys(ctx, st.termAddr, "enter")
 				} else if !ss.Dialog.IsTrustPrompt {
 					sig := ss.Dialog.Signature()
 					if sig != readyDialogSig {
@@ -665,11 +675,11 @@ readyLoop:
 	// matches the requested Vandra permission (AGY switches modes via shift+tab,
 	// and defaults to "auto" on startup when --mode is omitted).
 	if in.Session.Model != "" && in.Session.Model != st.model {
-		_ = p.herdr.Send(ctx, st.termAddr, "/model "+in.Session.Model)
+		_ = p.backend.Send(ctx, st.termAddr, "/model "+in.Session.Model)
 		st.model = in.Session.Model
 	}
 	if in.Session.Effort != "" && in.Session.Effort != st.effort {
-		_ = p.herdr.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
+		_ = p.backend.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
 		st.effort = in.Session.Effort
 	}
 	wantPerm := in.Session.Permission
@@ -712,7 +722,7 @@ readyLoop:
 			promptText += f.Path
 		}
 	}
-	if err := p.herdr.Send(ctx, st.termAddr, promptText); err != nil {
+	if err := p.backend.Send(ctx, st.termAddr, promptText); err != nil {
 		return err
 	}
 
@@ -737,7 +747,7 @@ readyLoop:
 				return nil
 			case <-panelTick.C:
 			}
-			screen, err := p.herdr.Read(ctx, st.termAddr, 0)
+			screen, err := p.backend.Read(ctx, st.termAddr, 0)
 			if err != nil {
 				continue
 			}
@@ -809,7 +819,7 @@ readyLoop:
 			return cause
 		}
 		intCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = p.herdr.Interrupt(intCtx, st.termAddr, 3)
+		_ = p.backend.Interrupt(intCtx, st.termAddr, 3)
 		cancel()
 		return &rpc.KindError{Kind: "turn_stopped", Message: "turn stopped"}
 	}
@@ -824,7 +834,7 @@ readyLoop:
 		flushTranscript()
 
 		// Check terminal health and screen state.
-		termInfo, err := p.herdr.Get(ctx, st.termAddr)
+		termInfo, err := p.backend.Get(ctx, st.termAddr)
 		if ctx.Err() != nil {
 			return cancelTurn()
 		}
@@ -832,7 +842,7 @@ readyLoop:
 			return &rpc.KindError{Kind: "transient", Message: "agy terminal exited during turn"}
 		}
 		p.recordStatusTitle(st, nativeID, termInfo.Status)
-		screen, err := p.herdr.Read(ctx, st.termAddr, 0)
+		screen, err := p.backend.Read(ctx, st.termAddr, 0)
 		if ctx.Err() != nil {
 			return cancelTurn()
 		}
@@ -855,7 +865,7 @@ readyLoop:
 			idlePolls = 0
 			idleSince = time.Time{}
 			if ss.Dialog.IsTrustPrompt {
-				_ = p.herdr.Keys(ctx, st.termAddr, "enter")
+				_ = p.backend.Keys(ctx, st.termAddr, "enter")
 				continue
 			}
 			sig := ss.Dialog.Signature()
@@ -953,7 +963,7 @@ func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dl
 		return err
 	}
 	if len(ans.Answers) == 0 {
-		return p.herdr.Keys(ctx, termAddr, "esc")
+		return p.backend.Keys(ctx, termAddr, "esc")
 	}
 	a := ans.Answers[0]
 	cursor := dlg.SelectedIndex
@@ -962,7 +972,7 @@ func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dl
 	}
 	if strings.TrimSpace(a.Text) != "" && dlg.HasWriteIn {
 		keys := append(MoveKeys(dlg.WriteInIndex-cursor), "enter")
-		if err := p.herdr.Keys(ctx, termAddr, keys...); err != nil {
+		if err := p.backend.Keys(ctx, termAddr, keys...); err != nil {
 			return err
 		}
 		select {
@@ -970,7 +980,7 @@ func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dl
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		}
-		return p.herdr.SendForce(ctx, termAddr, a.Text)
+		return p.backend.SendForce(ctx, termAddr, a.Text)
 	}
 	if dlg.SpaceToggles {
 		for _, chosen := range a.Choices {
@@ -979,7 +989,7 @@ func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dl
 				continue
 			}
 			keys := append(MoveKeys(idx-cursor), "space")
-			if err := p.herdr.Keys(ctx, termAddr, keys...); err != nil {
+			if err := p.backend.Keys(ctx, termAddr, keys...); err != nil {
 				return err
 			}
 			cursor = idx
@@ -989,15 +999,15 @@ func (p *Plugin) askQuestionDialog(ctx context.Context, out, termAddr string, dl
 				return context.Cause(ctx)
 			}
 		}
-		return p.herdr.Keys(ctx, termAddr, "enter")
+		return p.backend.Keys(ctx, termAddr, "enter")
 	}
 	if len(a.Choices) > 0 {
 		if idx := findOptionByLabel(dlg.Options, a.Choices[0]); idx >= 0 {
 			keys := append(MoveKeys(idx-cursor), "enter")
-			return p.herdr.Keys(ctx, termAddr, keys...)
+			return p.backend.Keys(ctx, termAddr, keys...)
 		}
 	}
-	return p.herdr.Keys(ctx, termAddr, "esc")
+	return p.backend.Keys(ctx, termAddr, "esc")
 }
 
 func findOptionByLabel(opts []DialogOption, label string) int {
@@ -1065,7 +1075,7 @@ func (p *Plugin) askPermissionDialog(ctx context.Context, out, termAddr string, 
 		return err
 	}
 	if ans.Option == "" {
-		return p.herdr.Keys(ctx, termAddr, "esc")
+		return p.backend.Keys(ctx, termAddr, "esc")
 	}
 	chosenIdx := -1
 	for i, o := range dlg.Options {
@@ -1079,14 +1089,14 @@ func (p *Plugin) askPermissionDialog(ctx context.Context, out, termAddr string, 
 		}
 	}
 	if chosenIdx < 0 {
-		return p.herdr.Keys(ctx, termAddr, "esc")
+		return p.backend.Keys(ctx, termAddr, "esc")
 	}
 	opt := dlg.Options[chosenIdx]
 	// Explicit multi-step key sequences (e.g. AGY subagent approval panel:
 	// ctrl+k to approve, alt+j -> 2 -> esc to deny).
 	if len(opt.Keys) > 0 {
 		for stepIdx, group := range opt.Keys {
-			if err := p.herdr.Keys(ctx, termAddr, group...); err != nil {
+			if err := p.backend.Keys(ctx, termAddr, group...); err != nil {
 				return err
 			}
 			if stepIdx+1 < len(opt.Keys) {
@@ -1104,12 +1114,12 @@ func (p *Plugin) askPermissionDialog(ctx context.Context, out, termAddr string, 
 	// if the dialog ignores number shortcuts).
 	if dlg.SelectedIndex >= 0 {
 		keys := append(MoveKeys(chosenIdx-dlg.SelectedIndex), "enter")
-		return p.herdr.Keys(ctx, termAddr, keys...)
+		return p.backend.Keys(ctx, termAddr, keys...)
 	}
 	if opt.Number > 0 {
-		return p.herdr.Keys(ctx, termAddr, strconv.Itoa(opt.Number))
+		return p.backend.Keys(ctx, termAddr, strconv.Itoa(opt.Number))
 	}
-	return p.herdr.Keys(ctx, termAddr, "enter")
+	return p.backend.Keys(ctx, termAddr, "enter")
 }
 
 func (p *Plugin) handleTranscript(params json.RawMessage) (any, error) {
@@ -1324,7 +1334,7 @@ func (p *Plugin) handleSteer(ctx context.Context, params json.RawMessage) error 
 	if st == nil || st.termAddr == "" {
 		return &rpc.KindError{Kind: "steer_refused", Message: "session terminal is not running"}
 	}
-	return p.herdr.Send(ctx, st.termAddr, in.Prompt.Text)
+	return p.backend.Send(ctx, st.termAddr, in.Prompt.Text)
 }
 
 func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) error {
@@ -1372,7 +1382,7 @@ func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) erro
 	if s := strings.TrimSpace(in.Instructions); s != "" {
 		cmd += " " + s
 	}
-	return p.herdr.Send(ctx, st.termAddr, cmd)
+	return p.backend.Send(ctx, st.termAddr, cmd)
 }
 
 func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage) error {
@@ -1414,7 +1424,7 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 		// Preserve discovered conversation ID so the next turn/attach resumes
 		// seamlessly with --conversation <native> and the new bypass flag.
 		_ = p.discoverNativeID(st)
-		_ = p.herdr.Kill(ctx, addr)
+		_ = p.backend.Kill(ctx, addr)
 		p.mu.Lock()
 		if st.termAddr == addr {
 			st.termAddr = ""
@@ -1461,7 +1471,7 @@ func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm
 			return nil
 		}
 
-		screen, err := p.herdr.Read(ctx, termAddr, 0)
+		screen, err := p.backend.Read(ctx, termAddr, 0)
 		if err != nil {
 			return err
 		}
@@ -1482,12 +1492,12 @@ func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			}
-			if again, err := p.herdr.Read(ctx, termAddr, 0); err == nil && ParseCurrentMode(again) == perm {
+			if again, err := p.backend.Read(ctx, termAddr, 0); err == nil && ParseCurrentMode(again) == perm {
 				return nil
 			}
 			continue
 		}
-		if err := p.herdr.Keys(ctx, termAddr, "shift+tab"); err != nil {
+		if err := p.backend.Keys(ctx, termAddr, "shift+tab"); err != nil {
 			return err
 		}
 		// Poll until AGY actually repaints a different mode (up to permChangeWait).
@@ -1498,7 +1508,7 @@ func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm
 			case <-ctx.Done():
 				return context.Cause(ctx)
 			}
-			nextScr, err := p.herdr.Read(ctx, termAddr, 0)
+			nextScr, err := p.backend.Read(ctx, termAddr, 0)
 			if err != nil {
 				return err
 			}
@@ -1569,7 +1579,7 @@ func classifyDialogOptions(options []DialogOption) []string {
 }
 
 func (p *Plugin) handleProcesses(ctx context.Context) (any, error) {
-	terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag})
+	terms, err := p.backend.List(ctx, false, map[string]string{labelAgent: agentTag})
 	if err != nil {
 		return map[string]any{"processes": []any{}}, nil
 	}
@@ -1603,11 +1613,11 @@ func (p *Plugin) handleStopSession(ctx context.Context, params json.RawMessage) 
 	}
 	p.mu.Unlock()
 	if st != nil && st.termAddr != "" {
-		return p.herdr.Kill(ctx, st.termAddr)
+		return p.backend.Kill(ctx, st.termAddr)
 	}
-	if terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil {
+	if terms, err := p.backend.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag}); err == nil {
 		for _, t := range terms {
-			_ = p.herdr.Kill(ctx, t.Address)
+			_ = p.backend.Kill(ctx, t.Address)
 		}
 	}
 	return nil
@@ -1623,12 +1633,12 @@ func (p *Plugin) handleStartSession(ctx context.Context, params json.RawMessage)
 }
 
 func (p *Plugin) handleStopResting(ctx context.Context) error {
-	terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag})
+	terms, err := p.backend.List(ctx, false, map[string]string{labelAgent: agentTag})
 	if err != nil {
 		return nil
 	}
 	for _, t := range terms {
-		_ = p.herdr.Kill(ctx, t.Address)
+		_ = p.backend.Kill(ctx, t.Address)
 	}
 	p.mu.Lock()
 	clear(p.sessions)
@@ -1642,7 +1652,7 @@ func (p *Plugin) handleDormant(ctx context.Context, params json.RawMessage) (any
 	if err := rpc.Decode(params, &s); err != nil {
 		return nil, err
 	}
-	terms, err := p.herdr.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag})
+	terms, err := p.backend.List(ctx, false, map[string]string{labelSession: s.ID, labelAgent: agentTag})
 	if err != nil || len(terms) == 0 {
 		return map[string]any{"dormant": true}, nil
 	}
