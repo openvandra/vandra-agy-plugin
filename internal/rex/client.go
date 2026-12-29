@@ -51,9 +51,10 @@ type Client struct {
 	mu      sync.Mutex
 	bin     string
 	putRoot string
-	putDirs map[string][]string       // blockID -> created private put staging dirs
-	meta    map[string]*blockMeta     // blockID -> metadata
+	putDirs map[string][]string        // blockID -> created private put staging dirs
+	meta    map[string]*blockMeta      // blockID -> metadata
 	leaders map[string][]*AttachStream // blockID -> ordered non-observe viewers; index 0 is leader
+	viewers map[string][]*AttachStream // blockID -> all attached viewers (leaders + observers)
 }
 
 // NewClient constructs a Rex backend client.
@@ -69,6 +70,7 @@ func NewClient(opts Options) *Client {
 		putDirs: make(map[string][]string),
 		meta:    make(map[string]*blockMeta),
 		leaders: make(map[string][]*AttachStream),
+		viewers: make(map[string][]*AttachStream),
 	}
 }
 
@@ -407,16 +409,10 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 		if err != nil {
 			return nil, err
 		}
-		wantAgy := labels["vandra_agent"] == "agy"
 		for _, sess := range sessions {
 			sid := sess.id()
 			if sid == "" {
 				continue
-			}
-			if wantAgy {
-				if _, _, ok := decodeLabel(sess.Label); !ok && !c.hasKnownSession(sid) {
-					continue
-				}
 			}
 			bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sid, "--short=false", "--json")
 			if bErr != nil {
@@ -771,8 +767,30 @@ func (c *Client) Read(ctx context.Context, terminal string, _ int) (string, erro
 }
 
 // Send writes text into a Rex block via `rex send` (bracketed-paste wrapped
-// when multiline) and submits with `rex send-key enter`.
+// when multiline) and submits with `rex send-key enter`. If the block is
+// currently blocked on a permission/question dialog (OSC 7501 state=blocked),
+// Send rejects the request with a blocked RPCError so prompts/steers cannot
+// accidentally answer an approval prompt; use SendForce to bypass that guard.
 func (c *Client) Send(ctx context.Context, terminal, text string) error {
+	if st, err := c.fetchProgramStatus(ctx, terminal); err == nil && st != nil && st.State == "blocked" {
+		kind := st.Kind
+		if kind == "" {
+			kind = "blocked"
+		}
+		return &herdr.RPCError{
+			Kind:    "blocked",
+			Message: fmt.Sprintf("%s is blocked (%s)", terminal, kind),
+		}
+	}
+	return c.sendUnconditional(ctx, terminal, text)
+}
+
+// SendForce submits text into a Rex block regardless of blocked status.
+func (c *Client) SendForce(ctx context.Context, terminal, text string) error {
+	return c.sendUnconditional(ctx, terminal, text)
+}
+
+func (c *Client) sendUnconditional(ctx context.Context, terminal, text string) error {
 	if text != "" {
 		payload := []byte(text)
 		if strings.ContainsAny(text, "\r\n") {
@@ -784,11 +802,6 @@ func (c *Client) Send(ctx context.Context, terminal, text string) error {
 		}
 	}
 	return c.Keys(ctx, terminal, "enter")
-}
-
-// SendForce submits text into a Rex block regardless of blocked status.
-func (c *Client) SendForce(ctx context.Context, terminal, text string) error {
-	return c.Send(ctx, terminal, text)
 }
 
 // Keys presses named keys using `rex send-key`.
@@ -810,9 +823,10 @@ func (c *Client) Interrupt(ctx context.Context, terminal string, _ float64) erro
 	return c.Keys(ctx, terminal, "esc")
 }
 
-// Kill closes the Rex block (and its dedicated Rex session when owned by Vandra).
-// Metadata and staged Put files are retained if Rex fails to close a live block
-// so attachments remain accessible and callers can retry cleanly.
+// Kill closes the Rex block, and kills its dedicated Rex session only when no
+// other blocks (e.g. user-added panes) exist in that session. Metadata and
+// staged Put files are retained if Rex fails to close a live block so
+// attachments remain accessible and callers can retry cleanly.
 func (c *Client) Kill(ctx context.Context, terminal string) error {
 	c.mu.Lock()
 	var dedicated bool
@@ -823,8 +837,24 @@ func (c *Client) Kill(ctx context.Context, terminal string) error {
 	}
 	c.mu.Unlock()
 
-	var err error
+	killWholeSession := false
 	if dedicated && sessionID != "" {
+		// Only kill the dedicated session when our block is the sole remaining block.
+		if bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json"); bErr == nil {
+			if blocks, pErr := parseBlocksJSON(bOut); pErr == nil {
+				otherBlocks := 0
+				for _, b := range blocks {
+					if b.blockID() != terminal {
+						otherBlocks++
+					}
+				}
+				killWholeSession = otherBlocks == 0
+			}
+		}
+	}
+
+	var err error
+	if killWholeSession {
 		_, err = c.execRex(ctx, nil, "kill", sessionID)
 	} else {
 		_, err = c.execRex(ctx, nil, "block", "close", terminal)
@@ -842,10 +872,43 @@ func (c *Client) Kill(ctx context.Context, terminal string) error {
 	for _, dir := range staged {
 		_ = os.RemoveAll(dir)
 	}
-	if err != nil && isRexNotFound(err) {
-		return nil
-	}
+	c.cleanupPersistedPutDirs(terminal)
 	return nil
+}
+
+func (c *Client) cleanupPersistedPutDirs(terminal string) {
+	rootDir, err := c.existingPutRoot()
+	if err != nil || rootDir == "" {
+		return
+	}
+	prefix := sanitizeDirToken(terminal) + "-"
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), prefix) {
+			_ = os.RemoveAll(filepath.Join(rootDir, e.Name()))
+		}
+	}
+}
+
+func (c *Client) existingPutRoot() (string, error) {
+	c.mu.Lock()
+	if c.putRoot != "" {
+		root := c.putRoot
+		c.mu.Unlock()
+		return root, nil
+	}
+	configured := c.opts.PutDir
+	c.mu.Unlock()
+	if configured != "" {
+		return configured, nil
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		return filepath.Join(cacheDir, "vandra-agy-rex-puts"), nil
+	}
+	return "", nil
 }
 
 func (c *Client) ensurePutRoot() (string, error) {
@@ -860,12 +923,21 @@ func (c *Client) ensurePutRoot() (string, error) {
 
 	var root string
 	var err error
+	var isRandomTemp bool
 	if configured != "" {
 		if err = os.MkdirAll(configured, 0o700); err != nil {
 			return "", err
 		}
 		root = configured
+	} else if cacheDir, cerr := os.UserCacheDir(); cerr == nil && cacheDir != "" {
+		// Private per-user cache dir (not world-writable /tmp) persists across
+		// plugin restarts so Kill can rediscover and clean up staged files.
+		root = filepath.Join(cacheDir, "vandra-agy-rex-puts")
+		if err = os.MkdirAll(root, 0o700); err != nil {
+			return "", err
+		}
 	} else {
+		isRandomTemp = true
 		root, err = os.MkdirTemp("", "vandra-agy-rex-put-*")
 		if err != nil {
 			return "", err
@@ -875,8 +947,7 @@ func (c *Client) ensurePutRoot() (string, error) {
 	c.mu.Lock()
 	if c.putRoot == "" {
 		c.putRoot = root
-	} else if configured == "" {
-		// Another goroutine created the temp root first; remove our duplicate.
+	} else if isRandomTemp {
 		_ = os.RemoveAll(root)
 		root = c.putRoot
 	}

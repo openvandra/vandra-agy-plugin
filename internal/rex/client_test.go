@@ -141,6 +141,11 @@ case "$CMD" in
         esac
         ;;
       close)
+        if [ -f "$STATE/fail_kill" ]; then
+          printf 'close refused\n' >&2
+          exit 1
+        fi
+        printf 'CLOSE:%s\n' "$*" >> "$STATE/sent.log"
         rm -f "$STATE/live"
         ;;
     esac
@@ -232,11 +237,19 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 		t.Fatalf("Get = (%+v, %v)", got, err)
 	}
 
-	// 4. Read, Send, Keys, and Put.
+	// 4. Read, blocked Send guard vs SendForce, Keys, and Put.
 	screen, err := c.Read(ctx, "blk-1", 0)
 	if err != nil || !strings.Contains(screen, "hello screen") {
 		t.Fatalf("Read = (%q, %v)", screen, err)
 	}
+	// Send must reject while OSC 7501 status is blocked; SendForce bypasses the guard.
+	if err := c.Send(ctx, "blk-1", "1"); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("expected Send blocked error while blocked, got %v", err)
+	}
+	if err := c.SendForce(ctx, "blk-1", "forced-while-blocked"); err != nil {
+		t.Fatalf("SendForce while blocked: %v", err)
+	}
+	_ = os.Remove(filepath.Join(stateDir, "blocked"))
 	if err := c.Send(ctx, "blk-1", "hi from vandra"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -294,6 +307,11 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	}
 	if err := stream.Resize(140, 45); err != nil {
 		t.Fatalf("leader Resize: %v", err)
+	}
+
+	// Leader Resize broadcasts updated dimensions to follower too.
+	if fTerm := follower.Terminal(); fTerm.Cols != 140 || fTerm.Rows != 45 {
+		t.Fatalf("follower did not receive leader resize broadcast: %+v", fTerm)
 	}
 
 	sentBytes, err := os.ReadFile(filepath.Join(stateDir, "sent.log"))
@@ -391,8 +409,14 @@ killBlock:
 	}
 	_ = os.Remove(filepath.Join(stateDir, "fail_kill"))
 
+	// Kill closes only blk-1 (preserving user-added blk-user pane in the session)
+	// and cleans up staged Put files.
 	if err := c.Kill(ctx, "blk-1"); err != nil {
 		t.Fatalf("Kill retry: %v", err)
+	}
+	sentBytes, _ = os.ReadFile(filepath.Join(stateDir, "sent.log"))
+	if !strings.Contains(string(sentBytes), "CLOSE:blk-1") {
+		t.Fatalf("expected Kill to close only blk-1 when session has other blocks, sentLog=%s", string(sentBytes))
 	}
 	if _, err := os.Stat(landed); !os.IsNotExist(err) {
 		t.Fatalf("expected Kill to clean up staged Put file %q", landed)
@@ -447,24 +471,27 @@ func TestRexErrorPropagationAndMalformedJSON(t *testing.T) {
 		t.Fatal("expected parseBlocksJSON error on malformed JSON")
 	}
 
-	// 3. Default Put creates private unpredictable staging directory outside fixed /tmp/vandra-agy-rex-puts.
+	// 3. Default Put creates private staging directory inside user cache dir
+	// (never world-writable /tmp/vandra-agy-rex-puts) and a restarted Client cleans it up on Kill.
 	landed, err := c.Put(ctx, "blk-priv", "note.txt", []byte("hi"))
 	if err != nil {
 		t.Fatalf("default Put: %v", err)
 	}
 	t.Cleanup(func() {
-		c.mu.Lock()
-		root := c.putRoot
-		c.mu.Unlock()
-		if root != "" {
-			_ = os.RemoveAll(root)
-		}
+		_ = os.RemoveAll(filepath.Dir(landed))
 	})
-	if strings.Contains(landed, "vandra-agy-rex-puts") {
-		t.Fatalf("Put used predictable path: %q", landed)
+	if strings.Contains(landed, "/tmp/vandra-agy-rex-puts") {
+		t.Fatalf("Put used world-writable /tmp path: %q", landed)
 	}
-	if fi, err := os.Stat(filepath.Dir(filepath.Dir(landed))); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("Put root perm = (%v, %v), want 0700", fi, err)
+	if fi, err := os.Stat(filepath.Dir(landed)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("Put staging dir perm = (%v, %v), want 0700", fi, err)
+	}
+	// Simulate plugin restart: a brand-new Client with empty in-memory putDirs
+	// cleans up the previously staged file when Kill runs.
+	c2 := NewClient(Options{Binary: fakeRex})
+	_ = c2.Kill(ctx, "blk-priv")
+	if _, err := os.Stat(landed); !os.IsNotExist(err) {
+		t.Fatalf("restarted Client.Kill did not clean up persisted Put file %q", landed)
 	}
 }
 

@@ -58,6 +58,7 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	if m := c.meta[terminal]; m != nil {
 		s.sessionID = m.sessionID
 	}
+	c.viewers[terminal] = append(c.viewers[terminal], s)
 	becameLeader := false
 	if !opts.Observe {
 		c.leaders[terminal] = append(c.leaders[terminal], s)
@@ -69,20 +70,32 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	// at the viewer's size rather than Rex's default geometry.
 	if becameLeader && opts.Cols > 0 && opts.Rows > 0 && (opts.Cols != info.Cols || opts.Rows != info.Rows) {
 		if c.resizeBlock(ctx, terminal, opts.Cols, opts.Rows, nil) == nil {
-			s.mu.Lock()
-			s.term.Cols = opts.Cols
-			s.term.Rows = opts.Rows
-			s.mu.Unlock()
-			c.mu.Lock()
-			if m := c.meta[terminal]; m != nil {
-				m.cols = opts.Cols
-				m.rows = opts.Rows
-			}
-			c.mu.Unlock()
+			c.broadcastSize(terminal, opts.Cols, opts.Rows)
 		}
 	}
 
 	return s, nil
+}
+
+// broadcastSize updates cached dimensions across client metadata and every
+// attached viewer (leaders and observers) and wakes their ReadLoops so they
+// emit updated size events.
+func (c *Client) broadcastSize(blockID string, cols, rows int) {
+	c.mu.Lock()
+	if m := c.meta[blockID]; m != nil {
+		m.cols = cols
+		m.rows = rows
+	}
+	vs := append([]*AttachStream(nil), c.viewers[blockID]...)
+	c.mu.Unlock()
+
+	for _, v := range vs {
+		v.mu.Lock()
+		v.term.Cols = cols
+		v.term.Rows = rows
+		v.mu.Unlock()
+		v.triggerWake()
+	}
 }
 
 // isLeader reports whether this viewer is the single controlling viewer for its
@@ -124,8 +137,10 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 	var lastVT []byte
 	first := true
 	lastLeader := s.isLeader()
+	lastCols, lastRows := 0, 0
+	pollCount := 0
 
-	emitOnce := func() (done bool, err error) {
+	emitOnce := func(checkExit bool) (done bool, err error) {
 		vt, capErr := s.captureVT(ctx)
 		if capErr != nil {
 			info, gerr := s.client.Get(ctx, s.blockID)
@@ -138,11 +153,23 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 			}
 			return false, nil
 		}
+		if checkExit {
+			if proc, perr := s.client.fetchProcess(ctx, s.blockID); perr == nil && proc != nil && proc.LastExit != nil {
+				code := proc.LastExit.ExitCode
+				reason := herdr.CloseReason{Reason: "exited", ExitCode: &code}
+				return true, onEvent(herdr.StreamEvent{Closed: true, Reason: reason})
+			}
+		}
 		leader := s.isLeader()
-		if first || !bytes.Equal(vt, lastVT) || leader != lastLeader {
+		t := s.Terminal()
+		sizeChanged := t.Cols > 0 && t.Rows > 0 && (first || t.Cols != lastCols || t.Rows != lastRows)
+		if first || !bytes.Equal(vt, lastVT) || leader != lastLeader || sizeChanged {
 			changedVT := first || !bytes.Equal(vt, lastVT)
 			lastVT = append(lastVT[:0], vt...)
 			lastLeader = leader
+			if sizeChanged {
+				lastCols, lastRows = t.Cols, t.Rows
+			}
 			var payload []byte
 			if changedVT {
 				payload = vt
@@ -151,11 +178,10 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 					payload = append([]byte("\x1b[H\x1b[2J"), vt...)
 				}
 			}
-			t := s.Terminal()
 			ev := herdr.StreamEvent{
 				Data:    payload,
 				Restart: first,
-				HasSize: first && t.Cols > 0 && t.Rows > 0,
+				HasSize: sizeChanged,
 				Cols:    t.Cols,
 				Rows:    t.Rows,
 				Leader:  leader,
@@ -168,22 +194,28 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 		return false, nil
 	}
 
-	if done, err := emitOnce(); done || err != nil {
+	if done, err := emitOnce(false); done || err != nil {
 		return err
 	}
 
 	tick := time.NewTicker(attachPollInterval)
 	defer tick.Stop()
 	for {
+		checkExit := false
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.closeCh:
 			return nil
 		case <-s.wakeCh:
+			checkExit = true
 		case <-tick.C:
+			pollCount++
+			if pollCount%8 == 0 {
+				checkExit = true
+			}
 		}
-		if done, err := emitOnce(); done || err != nil {
+		if done, err := emitOnce(checkExit); done || err != nil {
 			return err
 		}
 	}
@@ -262,21 +294,13 @@ func (s *AttachStream) resizeWithCell(cols, rows int, cell *[2]int) error {
 	if cols <= 0 || rows <= 0 || s.observe || !s.isLeader() {
 		return nil
 	}
-	s.mu.Lock()
-	s.term.Cols = cols
-	s.term.Rows = rows
-	s.mu.Unlock()
-
-	s.client.mu.Lock()
-	if m := s.client.meta[s.blockID]; m != nil {
-		m.cols = cols
-		m.rows = rows
-	}
-	s.client.mu.Unlock()
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return s.client.resizeBlock(ctx, s.blockID, cols, rows, cell)
+	if err := s.client.resizeBlock(ctx, s.blockID, cols, rows, cell); err != nil {
+		return err
+	}
+	s.client.broadcastSize(s.blockID, cols, rows)
+	return nil
 }
 
 // Focus is a no-op for Rex blocks (pane focus is managed by Rex clients).
@@ -296,8 +320,20 @@ func (s *AttachStream) Close() error {
 		s.mu.Unlock()
 
 		var promoted *AttachStream
+		s.client.mu.Lock()
+		vlist := s.client.viewers[s.blockID]
+		for i, item := range vlist {
+			if item == s {
+				vlist = append(vlist[:i], vlist[i+1:]...)
+				break
+			}
+		}
+		if len(vlist) == 0 {
+			delete(s.client.viewers, s.blockID)
+		} else {
+			s.client.viewers[s.blockID] = vlist
+		}
 		if !s.observe {
-			s.client.mu.Lock()
 			list := s.client.leaders[s.blockID]
 			for i, item := range list {
 				if item == s {
@@ -313,8 +349,8 @@ func (s *AttachStream) Close() error {
 			} else {
 				s.client.leaders[s.blockID] = list
 			}
-			s.client.mu.Unlock()
 		}
+		s.client.mu.Unlock()
 		if promoted != nil {
 			promoted.triggerWake()
 		}
