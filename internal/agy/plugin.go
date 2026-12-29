@@ -1237,7 +1237,7 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 	pos := int64(in.Range.From)
 	to := int64(in.Range.To)
 	maxBytes := int64(in.Range.MaxBytes)
-	titleSent := false
+	titleChecked := false
 	for {
 		lines, nextPos, err := ReadRange(in.Range.Path, pos, to, in.Range.MaxLines, maxBytes, in.Project, meter)
 		if err != nil {
@@ -1246,10 +1246,10 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 		if len(lines) == 0 {
 			return nil
 		}
-		if in.Project && !titleSent {
+		if in.Project && !titleChecked {
+			titleChecked = true
 			if title := p.resolveTitleForTranscript(in.Range.Path); title != "" {
 				lines[len(lines)-1].Title = title
-				titleSent = true
 			}
 		}
 		select {

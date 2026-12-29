@@ -3,6 +3,7 @@ package agy
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -100,13 +101,7 @@ func (p *Plugin) resolveTitleForTranscript(path string) string {
 	if appDir == "" {
 		appDir = p.appDataDir
 	}
-	if t := lookupSummaryDBTitle(context.Background(), appDir, native); t != "" {
-		p.mu.Lock()
-		p.titles[native] = t
-		p.mu.Unlock()
-		return t
-	}
-	return ""
+	return lookupSummaryDBTitle(context.Background(), appDir, native)
 }
 
 func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage) (any, error) {
@@ -121,8 +116,8 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 	var title string
 	var accountID string
 
-	// 1. Check live herdr-core terminals by PID or conversation for instant OSC 7501 title.
-	if p.herdr != nil {
+	// 1. Check live herdr-core terminals by PID and/or conversation for instant OSC 7501 title.
+	if p.herdr != nil && (in.PID > 0 || conv != "") {
 		if terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag}); err == nil {
 			for _, t := range terms {
 				sid := t.Labels[labelSession]
@@ -132,9 +127,9 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 					stNative = st.native
 				}
 				p.mu.Unlock()
-				matchPID := in.PID > 0 && (t.PID == in.PID || (t.Foreground != nil && t.Foreground.PID == in.PID))
-				matchConv := conv != "" && stNative == conv
-				if !matchPID && !matchConv {
+				matchPID := in.PID <= 0 || t.PID == in.PID || (t.Foreground != nil && t.Foreground.PID == in.PID)
+				matchConv := conv == "" || stNative == conv
+				if !matchPID || !matchConv {
 					continue
 				}
 				if conv == "" && stNative != "" {
@@ -156,20 +151,50 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 		}
 	}
 
-	// 2. Check in-memory OSC 7501 title cache.
-	if title == "" && conv != "" {
+	// 2. Check in-memory OSC 7501 title cache and session account mapping.
+	if conv != "" {
 		p.mu.Lock()
-		title = p.titles[conv]
+		if title == "" {
+			title = p.titles[conv]
+		}
+		if accountID == "" || title == "" {
+			for _, st := range p.sessions {
+				if st.native != conv {
+					continue
+				}
+				if accountID == "" {
+					accountID = st.accountID
+				}
+				if title == "" && st.title != "" {
+					title = st.title
+				}
+				break
+			}
+		}
 		p.mu.Unlock()
 	}
 
-	// 3. Fall back to AGY's conversation_summaries.db in the session's app data dir.
+	// 3. Fall back to AGY's conversation_summaries.db in the session's app data dir,
+	// default appDataDir, and any isolated account directories.
 	if title == "" && conv != "" && validAccountID(conv) {
 		if dataDir := p.accountDataDir(accountID); dataDir != "" {
 			title = lookupSummaryDBTitle(ctx, dataDir, conv)
 		}
 		if title == "" && accountID != "" && p.appDataDir != "" {
 			title = lookupSummaryDBTitle(ctx, p.appDataDir, conv)
+		}
+		if title == "" && p.dir != "" {
+			if entries, err := os.ReadDir(filepath.Join(p.dir, "accounts")); err == nil {
+				for _, e := range entries {
+					if !e.IsDir() || !validAccountID(e.Name()) || e.Name() == accountID {
+						continue
+					}
+					if t := lookupSummaryDBTitle(ctx, p.accountDataDir(e.Name()), conv); t != "" {
+						title = t
+						break
+					}
+				}
+			}
 		}
 	}
 

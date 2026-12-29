@@ -35,7 +35,7 @@ func TestHerdrStatusOSC7501UnmarshalAndCleanTitle(t *testing.T) {
 }
 
 func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
-	sockDir, err := os.MkdirTemp("/tmp", "hc-osc7501-*")
+	sockDir, err := os.MkdirTemp("", "hc-osc7501-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,6 +161,17 @@ func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
 		t.Fatalf("handleTerminalTitle = %+v", ttRes)
 	}
 
+	// 2b. handleTerminalTitle with both PID and mismatched conversation must NOT return the PID terminal's title.
+	mismatchParams, _ := json.Marshal(map[string]any{"pid": 4242, "conversation": "conv-other"})
+	mismatchAny, err := p.handleTerminalTitle(ctx, mismatchParams)
+	if err != nil {
+		t.Fatalf("handleTerminalTitle mismatch: %v", err)
+	}
+	mismatchRes := mismatchAny.(map[string]any)
+	if mismatchRes["title"] != "" {
+		t.Fatalf("expected empty title on PID+conversation mismatch, got %+v", mismatchRes)
+	}
+
 	// 3. handleRead stamps the cached OSC 7501 title onto projected LineRead protobuf bytes.
 	tp := TranscriptPath(appData, "conv-osc-1")
 	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
@@ -191,7 +202,8 @@ func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
 		t.Fatalf("resolveTitleForTranscript after rename = %q", got)
 	}
 
-	// 5. Fallback to conversation_summaries.db when no live OSC 7501 title is cached.
+	// 5. Fallback to conversation_summaries.db stays refreshable (not pinned in p.titles)
+	// and works for exited isolated-account sessions via session mapping and account scan.
 	if sqliteBin, lookErr := exec.LookPath("sqlite3"); lookErr == nil {
 		dbPath := filepath.Join(appData, "conversation_summaries.db")
 		cmd := exec.Command(sqliteBin, dbPath, `CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT); INSERT INTO conversation_summaries VALUES('conv-db-only', 'Summary DB Title');`)
@@ -201,6 +213,34 @@ func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
 		tp2 := TranscriptPath(appData, "conv-db-only")
 		if got := p.resolveTitleForTranscript(tp2); got != "Summary DB Title" {
 			t.Fatalf("DB fallback title = %q, want %q", got, "Summary DB Title")
+		}
+		// Update DB row and ensure resolveTitleForTranscript sees the refreshed title.
+		upd := exec.Command(sqliteBin, dbPath, `UPDATE conversation_summaries SET title = 'Refreshed DB Title' WHERE conversation_id = 'conv-db-only';`)
+		if out, err := upd.CombinedOutput(); err != nil {
+			t.Fatalf("update summary db: %v (%s)", err, string(out))
+		}
+		if got := p.resolveTitleForTranscript(tp2); got != "Refreshed DB Title" {
+			t.Fatalf("refreshed DB fallback title = %q, want %q", got, "Refreshed DB Title")
+		}
+		// Isolated-account fallback in handleTerminalTitle when no live terminal matches.
+		acctDataDir := p.accountDataDir("acct-iso")
+		if acctDataDir != "" && acctDataDir != appData {
+			if err := os.MkdirAll(acctDataDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			isoDB := filepath.Join(acctDataDir, "conversation_summaries.db")
+			seedIso := exec.Command(sqliteBin, isoDB, `CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT); INSERT INTO conversation_summaries VALUES('conv-iso-only', 'Isolated Account Title');`)
+			if out, err := seedIso.CombinedOutput(); err != nil {
+				t.Fatalf("seed isolated summary db: %v (%s)", err, string(out))
+			}
+			isoParams, _ := json.Marshal(map[string]any{"conversation": "conv-iso-only"})
+			isoAny, err := p.handleTerminalTitle(ctx, isoParams)
+			if err != nil {
+				t.Fatalf("handleTerminalTitle isolated: %v", err)
+			}
+			if isoRes := isoAny.(map[string]any); isoRes["title"] != "Isolated Account Title" {
+				t.Fatalf("isolated fallback handleTerminalTitle = %+v", isoRes)
+			}
 		}
 	}
 
