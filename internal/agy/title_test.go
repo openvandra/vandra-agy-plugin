@@ -161,15 +161,26 @@ func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
 		t.Fatalf("handleTerminalTitle = %+v", ttRes)
 	}
 
-	// 2b. handleTerminalTitle with both PID and mismatched conversation must NOT return the PID terminal's title.
+	// 2b. handleTerminalTitle with both PID and mismatched conversation must NOT return
+	// the PID terminal's title or invalidate a live session when PID mismatches conv.
 	mismatchParams, _ := json.Marshal(map[string]any{"pid": 4242, "conversation": "conv-other"})
 	mismatchAny, err := p.handleTerminalTitle(ctx, mismatchParams)
 	if err != nil {
 		t.Fatalf("handleTerminalTitle mismatch: %v", err)
 	}
-	mismatchRes := mismatchAny.(map[string]any)
-	if mismatchRes["title"] != "" {
+	if mismatchRes := mismatchAny.(map[string]any); mismatchRes["title"] != "" {
 		t.Fatalf("expected empty title on PID+conversation mismatch, got %+v", mismatchRes)
+	}
+	mismatchPIDParams, _ := json.Marshal(map[string]any{"pid": 9999, "conversation": "conv-osc-1"})
+	mismatchPIDAny, err := p.handleTerminalTitle(ctx, mismatchPIDParams)
+	if err != nil {
+		t.Fatalf("handleTerminalTitle mismatch PID: %v", err)
+	}
+	if res := mismatchPIDAny.(map[string]any); res["title"] != "" {
+		t.Fatalf("expected empty title on mismatched PID for live conv, got %+v", res)
+	}
+	if st.termAddr != "t1" {
+		t.Fatalf("mismatched PID cleared live session termAddr: %q", st.termAddr)
 	}
 
 	// 3. handleRead stamps the cached OSC 7501 title onto projected LineRead protobuf bytes.

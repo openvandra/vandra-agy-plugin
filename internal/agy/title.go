@@ -77,9 +77,9 @@ func conversationFromTranscriptPath(path string) (appDataDir, native string) {
 	return filepath.Dir(brainDir), convID
 }
 
-// markTerminalClosed clears active terminal state and evicts any cached live
-// OSC 7501 title for the exited/stopped terminal so future reads fall back to
-// AGY's conversation_summaries.db.
+// markTerminalClosed marks the terminal inactive and evicts any cached live
+// OSC 7501 title so future reads fall back to AGY's conversation_summaries.db.
+// It avoids mutating st.termAddr so concurrent turns reading st.termAddr never race.
 func (p *Plugin) markTerminalClosed(termAddr string) {
 	if termAddr == "" {
 		return
@@ -87,7 +87,7 @@ func (p *Plugin) markTerminalClosed(termAddr string) {
 	p.mu.Lock()
 	for _, st := range p.sessions {
 		if st.termAddr == termAddr {
-			st.termAddr = ""
+			st.termClosed = true
 			st.title = ""
 			if st.native != "" {
 				delete(p.titles, st.native)
@@ -108,7 +108,7 @@ func (p *Plugin) liveTitleForNative(native string) string {
 	defer p.mu.Unlock()
 	var active *sessionState
 	for _, st := range p.sessions {
-		if st.native == native && st.termAddr != "" {
+		if st.native == native && st.termAddr != "" && !st.termClosed {
 			active = st
 			break
 		}
@@ -165,6 +165,7 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 	var accountID string
 	listedLive := false
 	matchedLive := false
+	convLive := false
 
 	// 1. Check live herdr-core terminals by PID and/or conversation for instant OSC 7501 title.
 	if p.herdr != nil && (in.PID > 0 || conv != "") {
@@ -178,12 +179,16 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 					stNative = st.native
 				}
 				p.mu.Unlock()
+				if conv != "" && stNative == conv {
+					convLive = true
+				}
 				matchPID := in.PID <= 0 || t.PID == in.PID || (t.Foreground != nil && t.Foreground.PID == in.PID)
 				matchConv := conv == "" || stNative == conv
 				if !matchPID || !matchConv {
 					continue
 				}
 				matchedLive = true
+				convLive = true
 				if conv == "" && stNative != "" {
 					conv = stNative
 				}
@@ -203,14 +208,24 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 		}
 	}
 
+	// If both PID and conversation were supplied and a live terminal exists for
+	// conv with a different PID, do not invalidate the live session or return a
+	// mismatched title.
+	if in.PID > 0 && conv != "" && listedLive && !matchedLive && convLive {
+		return map[string]any{
+			"conversation": conv,
+			"title":        "",
+		}, nil
+	}
+
 	// 2. Check in-memory OSC 7501 title cache (only if still live) and session account mapping.
 	if conv != "" {
 		p.mu.Lock()
-		if listedLive && !matchedLive {
+		if listedLive && !convLive {
 			delete(p.titles, conv)
 			for _, st := range p.sessions {
 				if st.native == conv {
-					st.termAddr = ""
+					st.termClosed = true
 					st.title = ""
 				}
 			}

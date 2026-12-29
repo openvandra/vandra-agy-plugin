@@ -47,6 +47,7 @@ type sessionState struct {
 	cwd            string
 	accountID      string
 	termAddr       string
+	termClosed     bool
 	native         string
 	title          string
 	logPath        string
@@ -403,6 +404,9 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 				}
 				existing.permMu.Unlock()
 			}
+			p.mu.Lock()
+			existing.termClosed = false
+			p.mu.Unlock()
 			return existing, nil
 		}
 	}
