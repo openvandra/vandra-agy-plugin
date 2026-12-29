@@ -78,9 +78,9 @@ func FindBinary(explicit string) string {
 		candidates = append(candidates, filepath.Join(home, ".local", "bin", "rex"))
 	}
 	candidates = append(candidates,
-		"/Applications/Rex.app/Contents/MacOS/rex",
 		"/opt/homebrew/bin/rex",
 		"/usr/local/bin/rex",
+		"/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
 	)
 	for _, p := range candidates {
 		if p == "" {
@@ -233,6 +233,9 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		return herdr.Terminal{}, err
 	}
 	sessionID, blockID, pid := parseCreateJSON(out)
+	if sessionID == "" && !dedicated {
+		sessionID = c.opts.Session
+	}
 	if blockID == "" && sessionID != "" {
 		// Resolve the initial block created inside the new session.
 		bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json")
@@ -254,10 +257,38 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		return herdr.Terminal{}, fmt.Errorf("rex: could not determine created block ID from output: %s", strings.TrimSpace(string(out)))
 	}
 
+	if dedicated && sessionID != "" {
+		// Label the initial block as well as the session so block inspect/ls carry Vandra labels.
+		_, _ = c.execRex(ctx, nil, "block", "rename", "-s", sessionID, blockID, label)
+	}
+
 	cols, rows := opts.Cols, opts.Rows
-	if cols <= 0 || rows <= 0 {
+	if cols > 0 && rows > 0 {
+		var cell *[2]int
+		if opts.Display != nil {
+			cell = opts.Display.Cell
+		}
+		_ = c.resizeBlock(ctx, blockID, cols, rows, cell)
+	} else {
 		cols, rows = 120, 40
 	}
+
+	var fg *herdr.Foreground
+	if pid == 0 {
+		if proc, err := c.fetchProcess(ctx, blockID); err == nil {
+			if proc.Child != nil {
+				pid = proc.Child.PID
+			}
+			if proc.Foreground != nil && proc.Foreground.PID > 0 {
+				fg = &herdr.Foreground{
+					PID:  proc.Foreground.PID,
+					Name: proc.Foreground.Name,
+					Cwd:  proc.Foreground.Cwd,
+				}
+			}
+		}
+	}
+
 	labelsCopy := make(map[string]string, len(opts.Labels))
 	for k, v := range opts.Labels {
 		labelsCopy[k] = v
@@ -275,41 +306,130 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 	c.mu.Unlock()
 
 	return herdr.Terminal{
-		Address: blockID,
-		Name:    label,
-		Argv:    append([]string(nil), opts.Argv...),
-		Cwd:     opts.Cwd,
-		State:   "live",
-		PID:     pid,
-		Cols:    cols,
-		Rows:    rows,
-		Labels:  labelsCopy,
+		Address:    blockID,
+		Name:       label,
+		Argv:       append([]string(nil), opts.Argv...),
+		Cwd:        opts.Cwd,
+		State:      "live",
+		PID:        pid,
+		Cols:       cols,
+		Rows:       rows,
+		Labels:     labelsCopy,
+		Foreground: fg,
 	}, nil
 }
 
+type rexSession struct {
+	SessionID string `json:"session_id"`
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+}
+
+func (s rexSession) id() string {
+	if s.SessionID != "" {
+		return s.SessionID
+	}
+	return s.ID
+}
+
+func parseSessionsJSON(out []byte) ([]rexSession, error) {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	var list []rexSession
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		return list, nil
+	}
+	var wrap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &wrap); err == nil {
+		if raw, ok := wrap["sessions"]; ok {
+			var sessions []rexSession
+			if err := json.Unmarshal(raw, &sessions); err != nil {
+				return nil, fmt.Errorf("rex sessions JSON decode: %w", err)
+			}
+			return sessions, nil
+		}
+	}
+	snippet := string(trimmed)
+	if len(snippet) > 120 {
+		snippet = snippet[:120] + "…"
+	}
+	return nil, fmt.Errorf("rex sessions JSON: unexpected payload %q", snippet)
+}
+
 // List returns live Rex blocks matching the requested Vandra labels.
+// Real Rex requires `-s SESSION` with `rex block ls --json`, so when no shared
+// session is configured we enumerate sessions via `rex ls --json` first.
 func (c *Client) List(ctx context.Context, all bool, labels map[string]string) ([]herdr.Terminal, error) {
-	args := []string{"block", "ls", "--short=false", "--json"}
+	var rawBlocks []rexBlock
 	if c.opts.Session != "" {
-		args = append(args, "-s", c.opts.Session)
+		out, err := c.execRex(ctx, nil, "block", "ls", "-s", c.opts.Session, "--short=false", "--json")
+		if err != nil {
+			return nil, err
+		}
+		blocks, err := parseBlocksJSON(out)
+		if err != nil {
+			return nil, err
+		}
+		for i := range blocks {
+			if blocks[i].SessionID == "" {
+				blocks[i].SessionID = c.opts.Session
+			}
+		}
+		rawBlocks = blocks
 	} else {
-		args = append(args, "-A")
+		sOut, err := c.execRex(ctx, nil, "ls", "--json")
+		if err != nil {
+			return nil, err
+		}
+		sessions, err := parseSessionsJSON(sOut)
+		if err != nil {
+			return nil, err
+		}
+		wantAgy := labels["vandra_agent"] == "agy"
+		for _, sess := range sessions {
+			sid := sess.id()
+			if sid == "" {
+				continue
+			}
+			if wantAgy {
+				if _, ok := decodeLabel(sess.Label); !ok && !c.hasKnownSession(sid) {
+					continue
+				}
+			}
+			bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sid, "--short=false", "--json")
+			if bErr != nil {
+				if isRexNotFound(bErr) {
+					continue
+				}
+				return nil, bErr
+			}
+			blocks, pErr := parseBlocksJSON(bOut)
+			if pErr != nil {
+				return nil, pErr
+			}
+			for i := range blocks {
+				if blocks[i].SessionID == "" {
+					blocks[i].SessionID = sid
+				}
+				if blocks[i].SessionLabel == "" {
+					blocks[i].SessionLabel = sess.Label
+				}
+			}
+			rawBlocks = append(rawBlocks, blocks...)
+		}
 	}
-	out, err := c.execRex(ctx, nil, args...)
-	if err != nil {
-		return nil, err
-	}
-	rawBlocks, err := parseBlocksJSON(out)
-	if err != nil {
-		return nil, err
-	}
+
 	var terms []herdr.Terminal
 	for _, b := range rawBlocks {
+		c.rememberDiscoveredBlock(b)
 		t := c.blockToTerminal(b)
-		if !all && t.State != "live" {
+		if !labelsMatch(t.Labels, labels) {
 			continue
 		}
-		if !labelsMatch(t.Labels, labels) {
+		c.enrichTerminal(ctx, &t)
+		if !all && t.State != "live" {
 			continue
 		}
 		terms = append(terms, t)
@@ -317,11 +437,54 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 	return terms, nil
 }
 
-// Get inspects a single Rex block and maps its OSC 7501 program_status to herdr.Status.
+func (c *Client) hasKnownSession(sessionID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.meta {
+		if m.sessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) rememberDiscoveredBlock(b rexBlock) {
+	addr := b.blockID()
+	if addr == "" || b.SessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m, ok := c.meta[addr]; ok {
+		if m.sessionID == "" {
+			m.sessionID = b.SessionID
+		}
+		return
+	}
+	_, isDedicated := decodeLabel(b.SessionLabel)
+	c.meta[addr] = &blockMeta{
+		sessionID:        b.SessionID,
+		dedicatedSession: isDedicated && c.opts.Session == "",
+	}
+}
+
+func isRexNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "no such block")
+}
+
+// Get inspects a single Rex block and enriches it with live process, OSC 7501
+// program_status, size, and title via Rex block methods.
 func (c *Client) Get(ctx context.Context, terminal string) (herdr.Terminal, error) {
 	out, err := c.execRex(ctx, nil, "block", "inspect", terminal, "--json")
 	if err != nil {
-		// Fall back to list scan in case the block exited or inspect requires list lookup.
+		if isRexNotFound(err) {
+			return herdr.Terminal{Address: terminal, State: "finished"}, nil
+		}
+		// Fall back to list scan in case inspect failed transiently.
 		list, lerr := c.List(ctx, true, nil)
 		if lerr != nil {
 			return herdr.Terminal{}, fmt.Errorf("rex block inspect: %w; list fallback: %v", err, lerr)
@@ -333,14 +496,234 @@ func (c *Client) Get(ctx context.Context, terminal string) (herdr.Terminal, erro
 		}
 		return herdr.Terminal{Address: terminal, State: "finished"}, nil
 	}
+	b, err := parseInspectJSON(out, terminal)
+	if err != nil {
+		return herdr.Terminal{}, err
+	}
+	c.rememberDiscoveredBlock(b)
+	t := c.blockToTerminal(b)
+	c.enrichTerminal(ctx, &t)
+	return t, nil
+}
+
+func parseInspectJSON(out []byte, fallbackID string) (rexBlock, error) {
+	trimmed := bytes.TrimSpace(out)
+	var wrap struct {
+		SessionID    string    `json:"session_id"`
+		SessionLabel string    `json:"session_label"`
+		Block        *rexBlock `json:"block"`
+	}
+	if err := json.Unmarshal(trimmed, &wrap); err == nil && wrap.Block != nil {
+		b := *wrap.Block
+		if b.SessionID == "" {
+			b.SessionID = wrap.SessionID
+		}
+		if b.SessionLabel == "" {
+			b.SessionLabel = wrap.SessionLabel
+		}
+		if b.ID == "" && b.BlockID == "" {
+			b.BlockID = fallbackID
+		}
+		return b, nil
+	}
 	var b rexBlock
-	if err := json.Unmarshal(bytes.TrimSpace(out), &b); err != nil {
-		return herdr.Terminal{}, fmt.Errorf("rex block inspect decode: %w", err)
+	if err := json.Unmarshal(trimmed, &b); err != nil {
+		return rexBlock{}, fmt.Errorf("rex block inspect decode: %w", err)
 	}
 	if b.ID == "" && b.BlockID == "" {
-		b.ID = terminal
+		b.BlockID = fallbackID
 	}
-	return c.blockToTerminal(b), nil
+	return b, nil
+}
+
+type rexProcessResp struct {
+	LastExit *struct {
+		ExitCode int32  `json:"exit_code"`
+		Error    string `json:"error"`
+	} `json:"last_exit"`
+	Child *struct {
+		PID   int    `json:"pid"`
+		Name  string `json:"name"`
+		Path  string `json:"path"`
+		Argv0 string `json:"argv0"`
+		Cwd   string `json:"cwd"`
+	} `json:"child"`
+	Foreground *struct {
+		PID  int    `json:"pid"`
+		Name string `json:"name"`
+		Cwd  string `json:"cwd"`
+	} `json:"foreground"`
+}
+
+func (c *Client) fetchProcess(ctx context.Context, blockID string) (*rexProcessResp, error) {
+	out, err := c.execRex(ctx, nil, "block", "call", "-b", blockID, "process")
+	if err != nil {
+		return nil, err
+	}
+	var resp rexProcessResp
+	if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+type rexProgramStatusResp struct {
+	Records []rexProgramStatus `json:"records"`
+}
+
+func (c *Client) fetchProgramStatus(ctx context.Context, blockID string) (*herdr.Status, error) {
+	out, err := c.execRex(ctx, nil, "block", "call", "-b", blockID, "program_status")
+	if err != nil {
+		return nil, err
+	}
+	var resp rexProgramStatusResp
+	if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Records) == 0 {
+		return nil, nil
+	}
+	// Prefer the most recently updated record (or the last record if timestamps match).
+	best := resp.Records[len(resp.Records)-1]
+	for _, r := range resp.Records {
+		if r.UpdatedAt > best.UpdatedAt {
+			best = r
+		}
+	}
+	if best.State == "" {
+		return nil, nil
+	}
+	msg := best.Msg
+	if msg == "" {
+		msg = best.Message
+	}
+	app := best.App
+	if app == "" {
+		app = best.EffectiveApp
+	}
+	return &herdr.Status{
+		State: best.State,
+		Kind:  best.Kind,
+		App:   app,
+		Title: best.Title,
+		Msg:   msg,
+	}, nil
+}
+
+func (c *Client) fetchSize(ctx context.Context, blockID string) (cols, rows int, err error) {
+	out, err := c.execRex(ctx, nil, "block", "call", "-b", blockID, "size")
+	if err != nil {
+		return 0, 0, err
+	}
+	var resp struct {
+		Columns int `json:"columns"`
+		Cols    int `json:"cols"`
+		Rows    int `json:"rows"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+		return 0, 0, err
+	}
+	cols = resp.Columns
+	if cols == 0 {
+		cols = resp.Cols
+	}
+	return cols, resp.Rows, nil
+}
+
+func (c *Client) fetchTitle(ctx context.Context, blockID string) (string, error) {
+	out, err := c.execRex(ctx, nil, "block", "call", "-b", blockID, "title")
+	if err != nil {
+		return "", err
+	}
+	var resp struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &resp); err != nil {
+		return "", err
+	}
+	return resp.Title, nil
+}
+
+// enrichTerminal fills PID, foreground process, exit state, OSC 7501 status,
+// dimensions, and title from live Rex block methods in parallel.
+func (c *Client) enrichTerminal(ctx context.Context, t *herdr.Terminal) {
+	if t.Address == "" || t.State != "live" {
+		return
+	}
+	var (
+		wg     sync.WaitGroup
+		proc   *rexProcessResp
+		status *herdr.Status
+		cols   int
+		rows   int
+		title  string
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		proc, _ = c.fetchProcess(ctx, t.Address)
+	}()
+	go func() {
+		defer wg.Done()
+		status, _ = c.fetchProgramStatus(ctx, t.Address)
+	}()
+	go func() {
+		defer wg.Done()
+		cols, rows, _ = c.fetchSize(ctx, t.Address)
+	}()
+	go func() {
+		defer wg.Done()
+		title, _ = c.fetchTitle(ctx, t.Address)
+	}()
+	wg.Wait()
+
+	if proc != nil {
+		if proc.Child != nil {
+			if proc.Child.PID > 0 {
+				t.PID = proc.Child.PID
+			}
+			if t.Cwd == "" && proc.Child.Cwd != "" {
+				t.Cwd = proc.Child.Cwd
+			}
+		}
+		if proc.Foreground != nil && proc.Foreground.PID > 0 {
+			t.Foreground = &herdr.Foreground{
+				PID:  proc.Foreground.PID,
+				Name: proc.Foreground.Name,
+				Cwd:  proc.Foreground.Cwd,
+			}
+		}
+		if proc.LastExit != nil {
+			code := proc.LastExit.ExitCode
+			t.State = "finished"
+			t.ExitCode = &code
+			t.Reason = "exited"
+		}
+	}
+	if status != nil {
+		t.Status = status
+	}
+	if cols > 0 && rows > 0 {
+		t.Cols = cols
+		t.Rows = rows
+	}
+	if title != "" {
+		t.Title = title
+	}
+}
+
+func (c *Client) resizeBlock(ctx context.Context, blockID string, cols, rows int, cell *[2]int) error {
+	payload := map[string]any{
+		"columns": cols,
+		"rows":    rows,
+	}
+	if cell != nil && cell[0] > 0 && cell[1] > 0 {
+		payload["cell_width_px"] = cell[0]
+		payload["cell_height_px"] = cell[1]
+	}
+	raw, _ := json.Marshal(payload)
+	_, err := c.execRex(ctx, nil, "block", "call", "-b", blockID, "resize", string(raw))
+	return err
 }
 
 // Read captures the visible plain-text screen of a Rex terminal block.
@@ -352,10 +735,20 @@ func (c *Client) Read(ctx context.Context, terminal string, _ int) (string, erro
 	return string(out), nil
 }
 
-// Send pastes text and presses Enter atomically via `rex send --submit`.
+// Send writes text into a Rex block via `rex send` (bracketed-paste wrapped
+// when multiline) and submits with `rex send-key enter`.
 func (c *Client) Send(ctx context.Context, terminal, text string) error {
-	_, err := c.execRex(ctx, []byte(text), "send", "--submit", "-b", terminal)
-	return err
+	if text != "" {
+		payload := []byte(text)
+		if strings.ContainsAny(text, "\r\n") {
+			payload = append([]byte("\x1b[200~"), payload...)
+			payload = append(payload, []byte("\x1b[201~")...)
+		}
+		if _, err := c.execRex(ctx, payload, "send", "-b", terminal); err != nil {
+			return err
+		}
+	}
+	return c.Keys(ctx, terminal, "enter")
 }
 
 // SendForce submits text into a Rex block regardless of blocked status.
@@ -522,12 +915,14 @@ func labelsMatch(have, want map[string]string) bool {
 }
 
 type rexProgramStatus struct {
-	State   string `json:"state"`
-	Kind    string `json:"kind"`
-	App     string `json:"app"`
-	Title   string `json:"title"`
-	Msg     string `json:"msg"`
-	Message string `json:"message"`
+	State        string `json:"state"`
+	Kind         string `json:"kind"`
+	App          string `json:"app"`
+	EffectiveApp string `json:"effective_app"`
+	Title        string `json:"title"`
+	Msg          string `json:"msg"`
+	Message      string `json:"message"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 type rexBlock struct {
@@ -632,11 +1027,16 @@ func (c *Client) blockToTerminal(b rexBlock) herdr.Terminal {
 func parseCreateJSON(out []byte) (sessionID, blockID string, pid int) {
 	trimmed := bytes.TrimSpace(out)
 	var obj struct {
-		ID        string `json:"id"`
-		SessionID string `json:"session_id"`
-		BlockID   string `json:"block_id"`
-		PID       int    `json:"pid"`
-		Session   *struct {
+		ID             string   `json:"id"`
+		SessionID      string   `json:"session_id"`
+		BlockID        string   `json:"block_id"`
+		BlockIDs       []string `json:"block_ids"`
+		PID            int      `json:"pid"`
+		InitialWindows []struct {
+			WindowID string   `json:"window_id"`
+			BlockIDs []string `json:"block_ids"`
+		} `json:"initial_windows"`
+		Session *struct {
 			ID string `json:"id"`
 		} `json:"session"`
 		Block *struct {
@@ -662,6 +1062,17 @@ func parseCreateJSON(out []byte) (sessionID, blockID string, pid int) {
 	}
 	blockID = obj.BlockID
 	pid = obj.PID
+	if blockID == "" && len(obj.BlockIDs) > 0 {
+		blockID = obj.BlockIDs[0]
+	}
+	if blockID == "" {
+		for _, w := range obj.InitialWindows {
+			if len(w.BlockIDs) > 0 {
+				blockID = w.BlockIDs[0]
+				break
+			}
+		}
+	}
 	if blockID == "" && obj.Block != nil {
 		blockID = obj.Block.ID
 		if pid == 0 {

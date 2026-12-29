@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os/exec"
 	"sync"
 	"time"
@@ -112,7 +111,7 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 	lastLeader := s.isLeader()
 
 	emitOnce := func() (done bool, err error) {
-		vt, capErr := s.client.execRex(ctx, nil, "capture", "-b", s.blockID, "--format=vt")
+		vt, capErr := s.captureVT(ctx)
 		if capErr != nil {
 			info, gerr := s.client.Get(ctx, s.blockID)
 			if gerr != nil {
@@ -223,9 +222,28 @@ func (s *AttachStream) Write(data []byte, automatic bool) error {
 	return err
 }
 
+// captureVT reads the current terminal VT state via Rex's `format` block method
+// (preserving cursor position & SGR styling), falling back to `rex capture --format=vt`.
+func (s *AttachStream) captureVT(ctx context.Context) ([]byte, error) {
+	out, err := s.client.execRex(ctx, nil, "block", "call", "-b", s.blockID, "format", `{"format":"vt","extra_cursor":true,"extra_style":true}`)
+	if err == nil {
+		var resp struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(out), &resp) == nil {
+			return []byte(resp.Content), nil
+		}
+	}
+	return s.client.execRex(ctx, nil, "capture", "-b", s.blockID, "--format=vt")
+}
+
 // Resize forwards terminal geometry changes from the controlling viewer to Rex
-// via `rex block call -b <block> resize '{"cols":...,"rows":...}'`.
+// via `rex block call -b <block> resize '{"columns":...,"rows":...}'`.
 func (s *AttachStream) Resize(cols, rows int) error {
+	return s.resizeWithCell(cols, rows, nil)
+}
+
+func (s *AttachStream) resizeWithCell(cols, rows int, cell *[2]int) error {
 	if cols <= 0 || rows <= 0 || s.observe || !s.isLeader() {
 		return nil
 	}
@@ -243,17 +261,16 @@ func (s *AttachStream) Resize(cols, rows int) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	payload := fmt.Sprintf(`{"cols":%d,"rows":%d}`, cols, rows)
-	_, err := s.client.execRex(ctx, nil, "block", "call", "-b", s.blockID, "resize", payload)
-	return err
+	return s.client.resizeBlock(ctx, s.blockID, cols, rows, cell)
 }
 
 // Focus is a no-op for Rex blocks (pane focus is managed by Rex clients).
 func (s *AttachStream) Focus(bool) error { return nil }
 
-// SendFacts forwards display dimensions without disturbing Rex client palettes.
-func (s *AttachStream) SendFacts(_ herdr.Display, cols, rows int) error {
-	return s.Resize(cols, rows)
+// SendFacts forwards display dimensions and cell pixel geometry without
+// overriding Rex client color themes.
+func (s *AttachStream) SendFacts(disp herdr.Display, cols, rows int) error {
+	return s.resizeWithCell(cols, rows, disp.Cell)
 }
 
 // Close detaches the viewer without terminating the underlying Rex block.

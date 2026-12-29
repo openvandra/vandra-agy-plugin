@@ -31,22 +31,40 @@ CMD="${1:-}"
 shift || true
 
 case "$CMD" in
+  ls)
+    if [ -f "$STATE/fail_all" ]; then
+      printf 'server unreachable\n' >&2
+      exit 1
+    fi
+    if [ -f "$STATE/bad_json" ]; then
+      printf '{"unexpected":true}\n'
+      exit 0
+    fi
+    LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
+    if [ -f "$STATE/live" ]; then
+      printf '{"sessions":[{"session_id":"sess-1","label":"%s"}]}\n' "$LABEL"
+    else
+      printf '{"sessions":[]}\n'
+    fi
+    ;;
   new)
     LABEL="${1:-}"
     printf '%s\n' "$LABEL" > "$STATE/label"
     printf '1' > "$STATE/live"
     printf 'hello screen\n' > "$STATE/vt"
-    printf '{"session_id":"sess-1","block_id":"blk-1","pid":7777}\n'
+    printf '{"session_id":"sess-1","initial_windows":[{"window_id":"win-1","block_ids":["blk-1"]}]}\n'
     ;;
   run)
     printf '1' > "$STATE/live"
     printf 'shared block\n' > "$STATE/vt"
-    printf '{"session_id":"shared-sess","block_id":"blk-2","pid":8888}\n'
+    printf '{"window_id":"win-2","block_ids":["blk-2"]}\n'
     ;;
   block)
     SUB="${1:-}"
     shift || true
     case "$SUB" in
+      rename)
+        ;;
       ls)
         if [ -f "$STATE/fail_all" ]; then
           printf 'server unreachable\n' >&2
@@ -58,9 +76,9 @@ case "$CMD" in
         fi
         LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
         if [ -f "$STATE/live" ]; then
-          printf '[{"id":"blk-1","session_id":"sess-1","label":"%s","state":"live","pid":7777,"cols":100,"rows":32,"program_status":{"state":"working","app":"antigravity","title":"Fix Rex Title","msg":"Running"}}]\n' "$LABEL"
+          printf '{"blocks":[{"block_id":"blk-1","label":"%s","window_id":"win-1"}]}\n' "$LABEL"
         else
-          printf '[]\n'
+          printf '{"blocks":[]}\n'
         fi
         ;;
       inspect)
@@ -70,14 +88,57 @@ case "$CMD" in
         fi
         LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
         if [ -f "$STATE/live" ]; then
-          printf '{"id":"blk-1","session_id":"sess-1","label":"%s","state":"live","pid":7777,"cols":100,"rows":32,"program_status":{"state":"blocked","kind":"permission","app":"antigravity","title":"Fix Rex Title","msg":"Approve bash?"}}\n' "$LABEL"
+          printf '{"session_id":"sess-1","block":{"block_id":"blk-1","label":"%s","window_id":"win-1"}}\n' "$LABEL"
         else
-          printf '{"id":"blk-1","session_id":"sess-1","label":"%s","state":"exited","exited":true,"exit_code":0}\n' "$LABEL"
+          printf 'Error: block target "blk-1" not found\n' >&2
+          exit 1
         fi
         ;;
       call)
-        printf 'CALL:%s\n' "$*" >> "$STATE/sent.log"
-        printf '{"ok":true}\n'
+        # args: -b <blockID> <method> [json]
+        if [ "${1:-}" = "-b" ]; then
+          BLK="${2:-}"
+          shift 2
+        fi
+        METHOD="${1:-}"
+        shift || true
+        case "$METHOD" in
+          process)
+            if [ ! -f "$STATE/live" ]; then
+              printf 'Error: block target "blk-1" not found\n' >&2
+              exit 1
+            fi
+            printf '{"last_exit":null,"child":{"pid":7777,"name":"agy","cwd":"/tmp"},"foreground":{"pid":7777,"name":"agy","cwd":"/tmp"}}\n'
+            ;;
+          program_status)
+            if [ -f "$STATE/blocked" ]; then
+              printf '{"records":[{"state":"blocked","kind":"permission","app":"antigravity","title":"Fix Rex Title","msg":"Approve bash?","updated_at":"2026-12-29T11:00:00Z"}]}\n'
+            else
+              printf '{"records":[{"state":"working","app":"antigravity","title":"Fix Rex Title","msg":"Running","updated_at":"2026-12-29T11:00:00Z"}]}\n'
+            fi
+            ;;
+          size)
+            printf '{"columns":100,"rows":32}\n'
+            ;;
+          title)
+            printf '{"title":"AGY Window"}\n'
+            ;;
+          format)
+            if [ ! -f "$STATE/live" ]; then
+              printf 'Error: block target "blk-1" not found\n' >&2
+              exit 1
+            fi
+            VT=$(cat "$STATE/vt")
+            printf '{"content":"%s","eof":true}\n' "$VT"
+            ;;
+          resize)
+            printf 'CALL:-b %s resize %s\n' "${BLK:-}" "${1:-}" >> "$STATE/sent.log"
+            printf '{}\n'
+            ;;
+          *)
+            printf '{}\n'
+            ;;
+        esac
         ;;
       close)
         rm -f "$STATE/live"
@@ -93,7 +154,7 @@ case "$CMD" in
   send)
     BODY=$(cat)
     printf 'SEND:%s\n' "$BODY" >> "$STATE/sent.log"
-    printf 'updated:%s\n' "$BODY" > "$STATE/vt"
+    printf 'updated:%s' "$BODY" > "$STATE/vt"
     ;;
   send-key)
     printf 'KEYS:%s\n' "$*" >> "$STATE/sent.log"
@@ -102,8 +163,8 @@ case "$CMD" in
     rm -f "$STATE/live"
     ;;
   events)
-    printf '{"type":"terminal.program_status_changed"}\n'
-    sleep 5
+    printf '{"type":"session_event","payload":{"event":{"type":"program_status_changed"}}}\n'
+    exec sleep 5
     ;;
   *)
     exit 1
@@ -158,7 +219,10 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 		t.Fatalf("List status = %+v", list[0].Status)
 	}
 
-	// 3. Get decodes blocked permission OSC 7501 status.
+	// 3. Get decodes blocked permission OSC 7501 status via `block call program_status`.
+	if err := os.WriteFile(filepath.Join(stateDir, "blocked"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	got, err := c.Get(ctx, "blk-1")
 	if err != nil || got.Status == nil || got.Status.State != "blocked" || got.Status.Kind != "permission" || got.Status.Msg != "Approve bash?" {
 		t.Fatalf("Get = (%+v, %v)", got, err)
@@ -212,7 +276,7 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	if err := stream.Write([]byte("AUTO_LEADER"), true); err != nil {
 		t.Fatalf("leader automatic Write: %v", err)
 	}
-	// Resize from leader forwards `rex block call -b blk-1 resize '{"cols":140,"rows":45}'`;
+	// Resize from leader forwards `rex block call -b blk-1 resize '{"columns":140,"rows":45}'`;
 	// follower resize is ignored.
 	if err := follower.Resize(80, 24); err != nil {
 		t.Fatalf("follower Resize: %v", err)
@@ -232,10 +296,10 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	if !strings.Contains(sentLog, "SEND:AUTO_LEADER") {
 		t.Fatalf("leader automatic reply missing: %s", sentLog)
 	}
-	if strings.Contains(sentLog, `"cols":80`) {
+	if strings.Contains(sentLog, `"columns":80`) {
 		t.Fatalf("non-leader resize was forwarded: %s", sentLog)
 	}
-	if !strings.Contains(sentLog, `CALL:-b blk-1 resize {"cols":140,"rows":45}`) {
+	if !strings.Contains(sentLog, `CALL:-b blk-1 resize {"columns":140,"rows":45}`) {
 		t.Fatalf("leader resize call missing: %s", sentLog)
 	}
 
