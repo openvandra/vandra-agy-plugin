@@ -671,8 +671,8 @@ func (p *Plugin) accountInUse(ctx context.Context, providerID string) bool {
 		}
 	}
 	p.mu.Unlock()
-	if p.herdr != nil {
-		if terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag, labelAccount: providerID}); err == nil && len(terms) > 0 {
+	if p.backend != nil {
+		if terms, err := p.backend.List(ctx, false, map[string]string{labelAgent: agentTag, labelAccount: providerID}); err == nil && len(terms) > 0 {
 			return true
 		}
 	}

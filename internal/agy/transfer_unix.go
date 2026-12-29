@@ -461,8 +461,8 @@ func (p *Plugin) quiesceNativeSession(ctx context.Context, native string) error 
 	}
 	p.mu.Unlock()
 	for _, addr := range toKill {
-		if p.herdr != nil {
-			_ = p.herdr.Kill(ctx, addr)
+		if p.backend != nil {
+			_ = p.backend.Kill(ctx, addr)
 		}
 	}
 	return nil
