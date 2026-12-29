@@ -76,7 +76,7 @@ case "$CMD" in
         fi
         LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
         if [ -f "$STATE/live" ]; then
-          printf '{"blocks":[{"block_id":"blk-1","label":"%s","window_id":"win-1"}]}\n' "$LABEL"
+          printf '{"blocks":[{"block_id":"blk-1","label":"%s","window_id":"win-1"},{"block_id":"blk-user","label":"vim","window_id":"win-1"}]}\n' "$LABEL"
         else
           printf '{"blocks":[]}\n'
         fi
@@ -160,6 +160,10 @@ case "$CMD" in
     printf 'KEYS:%s\n' "$*" >> "$STATE/sent.log"
     ;;
   kill)
+    if [ -f "$STATE/fail_kill" ]; then
+      printf 'kill refused\n' >&2
+      exit 1
+    fi
     rm -f "$STATE/live"
     ;;
   events)
@@ -255,13 +259,20 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 		t.Fatalf("staging dir perm = (%v, %v), want 0700", fi, err)
 	}
 
-	// 5. Attach streams initial VT snapshot, enforces single-leader automatic input & resize,
-	// promotes next viewer on close, and emits Closed on Kill.
-	stream, err := c.Attach(ctx, "blk-1", herdr.AttachOptions{Cols: 100, Rows: 32})
+	// 5. Attach streams initial VT snapshot, applies initial leader size to Rex,
+	// enforces single-leader automatic input & resize, promotes next viewer on close,
+	// and emits Closed on Kill.
+	stream, err := c.Attach(ctx, "blk-1", herdr.AttachOptions{Cols: 112, Rows: 36})
 	if err != nil {
 		t.Fatalf("Attach leader: %v", err)
 	}
 	defer func() { _ = stream.Close() }()
+	if gotTerm := stream.Terminal(); gotTerm.Cols != 112 || gotTerm.Rows != 36 {
+		t.Fatalf("Attach did not apply initial leader size: %+v", gotTerm)
+	}
+	if sb, err := os.ReadFile(filepath.Join(stateDir, "sent.log")); err != nil || !strings.Contains(string(sb), `CALL:-b blk-1 resize {"columns":112,"rows":36}`) {
+		t.Fatalf("Attach did not resize Rex block to initial leader size: %q (%v)", string(sb), err)
+	}
 
 	follower, err := c.Attach(ctx, "blk-1", herdr.AttachOptions{Cols: 100, Rows: 32})
 	if err != nil {
@@ -367,8 +378,21 @@ killBlock:
 		t.Fatal("timed out waiting for follower initial VT snapshot")
 	}
 
+	// Failed Kill must retain metadata and staged Put files so retries succeed
+	// and attachments stay accessible while the block is still live.
+	if err := os.WriteFile(filepath.Join(stateDir, "fail_kill"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Kill(ctx, "blk-1"); err == nil {
+		t.Fatal("expected Kill error when fail_kill is set")
+	}
+	if _, err := os.Stat(landed); err != nil {
+		t.Fatalf("failed Kill prematurely removed staged Put file %q: %v", landed, err)
+	}
+	_ = os.Remove(filepath.Join(stateDir, "fail_kill"))
+
 	if err := c.Kill(ctx, "blk-1"); err != nil {
-		t.Fatalf("Kill: %v", err)
+		t.Fatalf("Kill retry: %v", err)
 	}
 	if _, err := os.Stat(landed); !os.IsNotExist(err) {
 		t.Fatalf("expected Kill to clean up staged Put file %q", landed)
@@ -445,12 +469,28 @@ func TestRexErrorPropagationAndMalformedJSON(t *testing.T) {
 }
 
 func TestEncodeDecodeLabel(t *testing.T) {
-	lbl := encodeLabel(map[string]string{"vandra_agent": "agy", "vandra_session": "abc123", "vandra_account": "acct9"})
-	got, ok := decodeLabel(lbl)
-	if !ok || got["vandra_agent"] != "agy" || got["vandra_session"] != "abc123" || got["vandra_account"] != "acct9" {
-		t.Fatalf("decodeLabel(%q) = (%+v, %v)", lbl, got, ok)
+	lbl := encodeLabel(map[string]string{"vandra_agent": "agy", "vandra_session": "abc123", "vandra_account": "acct9"}, false)
+	got, bypass, ok := decodeLabel(lbl)
+	if !ok || bypass || got["vandra_agent"] != "agy" || got["vandra_session"] != "abc123" || got["vandra_account"] != "acct9" {
+		t.Fatalf("decodeLabel(%q) = (%+v, %v, %v)", lbl, got, bypass, ok)
 	}
-	if _, ok := decodeLabel("unrelated-session"); ok {
+	bypassLbl := encodeLabel(map[string]string{"vandra_agent": "agy", "vandra_session": "abc123"}, true)
+	got2, bypass2, ok2 := decodeLabel(bypassLbl)
+	if !ok2 || !bypass2 || got2["vandra_session"] != "abc123" || got2["vandra_account"] != "" {
+		t.Fatalf("decodeLabel(%q) = (%+v, %v, %v)", bypassLbl, got2, bypass2, ok2)
+	}
+	// Restarted client recovers --dangerously-skip-permissions from label even without in-memory meta.
+	c := NewClient(Options{})
+	term := c.blockToTerminal(rexBlock{BlockID: "blk-b", Label: bypassLbl})
+	if len(term.Argv) < 2 || term.Argv[1] != "--dangerously-skip-permissions" {
+		t.Fatalf("expected bypass argv recovered from label, got %+v", term.Argv)
+	}
+	// User-added pane in a dedicated Rex session must not inherit Vandra labels.
+	userPane := c.blockToTerminal(rexBlock{BlockID: "blk-user", Label: "vim", SessionLabel: lbl})
+	if len(userPane.Labels) != 0 {
+		t.Fatalf("user-added pane inherited Vandra labels: %+v", userPane.Labels)
+	}
+	if _, _, ok := decodeLabel("unrelated-session"); ok {
 		t.Fatal("unrelated label should not decode")
 	}
 }

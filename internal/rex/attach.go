@@ -37,16 +37,12 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	if err != nil {
 		return nil, err
 	}
-	if opts.Cols > 0 && opts.Rows > 0 {
-		if info.Cols <= 0 {
-			info.Cols = opts.Cols
-		}
-		if info.Rows <= 0 {
-			info.Rows = opts.Rows
-		}
-	}
 	if info.Cols <= 0 || info.Rows <= 0 {
-		info.Cols, info.Rows = 120, 40
+		if opts.Cols > 0 && opts.Rows > 0 {
+			info.Cols, info.Rows = opts.Cols, opts.Rows
+		} else {
+			info.Cols, info.Rows = 120, 40
+		}
 	}
 
 	s := &AttachStream{
@@ -62,10 +58,29 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	if m := c.meta[terminal]; m != nil {
 		s.sessionID = m.sessionID
 	}
+	becameLeader := false
 	if !opts.Observe {
 		c.leaders[terminal] = append(c.leaders[terminal], s)
+		becameLeader = len(c.leaders[terminal]) == 1
 	}
 	c.mu.Unlock()
+
+	// Apply the leader's requested dimensions to Rex on attach so the PTY opens
+	// at the viewer's size rather than Rex's default geometry.
+	if becameLeader && opts.Cols > 0 && opts.Rows > 0 && (opts.Cols != info.Cols || opts.Rows != info.Rows) {
+		if c.resizeBlock(ctx, terminal, opts.Cols, opts.Rows, nil) == nil {
+			s.mu.Lock()
+			s.term.Cols = opts.Cols
+			s.term.Rows = opts.Rows
+			s.mu.Unlock()
+			c.mu.Lock()
+			if m := c.meta[terminal]; m != nil {
+				m.cols = opts.Cols
+				m.rows = opts.Rows
+			}
+			c.mu.Unlock()
+		}
+	}
 
 	return s, nil
 }
