@@ -368,15 +368,22 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	}
 
 killBlock:
-	// Closing leader promotes follower so follower's automatic reply now forwards.
+	// Closing leader promotes follower, applies follower's saved geometry (80x24)
+	// to Rex, and lets follower's automatic reply forward.
 	_ = stream.Close()
 	if err := <-loopDone; err != nil {
 		t.Fatalf("leader ReadLoop err after detach: %v", err)
+	}
+	if got := follower.Terminal(); got.Cols != 80 || got.Rows != 24 {
+		t.Fatalf("promoted follower geometry = %+v, want 80x24", got)
 	}
 	if err := follower.Write([]byte("AUTO_PROMOTED"), true); err != nil {
 		t.Fatalf("promoted follower automatic Write: %v", err)
 	}
 	sentBytes, _ = os.ReadFile(filepath.Join(stateDir, "sent.log"))
+	if !strings.Contains(string(sentBytes), `CALL:-b blk-1 resize {"columns":80,"rows":24}`) {
+		t.Fatalf("promoted follower geometry resize missing: %s", string(sentBytes))
+	}
 	if !strings.Contains(string(sentBytes), "SEND:AUTO_PROMOTED") {
 		t.Fatalf("promoted follower automatic reply missing: %s", string(sentBytes))
 	}
@@ -487,11 +494,21 @@ func TestRexErrorPropagationAndMalformedJSON(t *testing.T) {
 		t.Fatalf("Put staging dir perm = (%v, %v), want 0700", fi, err)
 	}
 	// Simulate plugin restart: a brand-new Client with empty in-memory putDirs
-	// cleans up the previously staged file when Kill runs.
+	// cleans up blk-priv without touching sibling blk-priv-2!
+	sibling, err := c.Put(ctx, "blk-priv-2", "keep.txt", []byte("keep"))
+	if err != nil {
+		t.Fatalf("sibling Put: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.RemoveAll(filepath.Dir(sibling))
+	})
 	c2 := NewClient(Options{Binary: fakeRex})
 	_ = c2.Kill(ctx, "blk-priv")
 	if _, err := os.Stat(landed); !os.IsNotExist(err) {
 		t.Fatalf("restarted Client.Kill did not clean up persisted Put file %q", landed)
+	}
+	if _, err := os.Stat(sibling); err != nil {
+		t.Fatalf("Kill(blk-priv) deleted sibling blk-priv-2 attachment %q: %v", sibling, err)
 	}
 }
 
@@ -516,6 +533,12 @@ func TestEncodeDecodeLabel(t *testing.T) {
 	userPane := c.blockToTerminal(rexBlock{BlockID: "blk-user", Label: "vim", SessionLabel: lbl})
 	if len(userPane.Labels) != 0 {
 		t.Fatalf("user-added pane inherited Vandra labels: %+v", userPane.Labels)
+	}
+	// Colons inside session/account IDs round-trip reversibly.
+	colonLbl := encodeLabel(map[string]string{"vandra_agent": "agy", "vandra_session": "s:1", "vandra_account": "acct:a"}, true)
+	gotColon, bypassColon, okColon := decodeLabel(colonLbl)
+	if !okColon || !bypassColon || gotColon["vandra_session"] != "s:1" || gotColon["vandra_account"] != "acct:a" {
+		t.Fatalf("colon label round-trip failed: %q -> (%+v, %v, %v)", colonLbl, gotColon, bypassColon, okColon)
 	}
 	if _, _, ok := decodeLabel("unrelated-session"); ok {
 		t.Fatal("unrelated label should not decode")

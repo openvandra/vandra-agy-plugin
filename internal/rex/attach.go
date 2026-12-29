@@ -25,6 +25,9 @@ type AttachStream struct {
 
 	mu       sync.Mutex
 	term     herdr.Terminal
+	wantCols int
+	wantRows int
+	wantCell *[2]int
 	closed   bool
 	wakeCh   chan struct{}
 	closeCh  chan struct{}
@@ -46,12 +49,14 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	}
 
 	s := &AttachStream{
-		client:  c,
-		blockID: terminal,
-		observe: opts.Observe,
-		term:    info,
-		wakeCh:  make(chan struct{}, 1),
-		closeCh: make(chan struct{}),
+		client:   c,
+		blockID:  terminal,
+		observe:  opts.Observe,
+		term:     info,
+		wantCols: opts.Cols,
+		wantRows: opts.Rows,
+		wakeCh:   make(chan struct{}, 1),
+		closeCh:  make(chan struct{}),
 	}
 
 	c.mu.Lock()
@@ -153,13 +158,6 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 			}
 			return false, nil
 		}
-		if checkExit {
-			if proc, perr := s.client.fetchProcess(ctx, s.blockID); perr == nil && proc != nil && proc.LastExit != nil {
-				code := proc.LastExit.ExitCode
-				reason := herdr.CloseReason{Reason: "exited", ExitCode: &code}
-				return true, onEvent(herdr.StreamEvent{Closed: true, Reason: reason})
-			}
-		}
 		leader := s.isLeader()
 		t := s.Terminal()
 		sizeChanged := t.Cols > 0 && t.Rows > 0 && (first || t.Cols != lastCols || t.Rows != lastRows)
@@ -189,6 +187,15 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 			first = false
 			if err := onEvent(ev); err != nil {
 				return true, err
+			}
+		}
+		// Check exit after emitting any final screen snapshot so viewers never
+		// lose the process's final output before the closed event.
+		if checkExit {
+			if proc, perr := s.client.fetchProcess(ctx, s.blockID); perr == nil && proc != nil && proc.LastExit != nil {
+				code := proc.LastExit.ExitCode
+				reason := herdr.CloseReason{Reason: "exited", ExitCode: &code}
+				return true, onEvent(herdr.StreamEvent{Closed: true, Reason: reason})
 			}
 		}
 		return false, nil
@@ -291,7 +298,21 @@ func (s *AttachStream) Resize(cols, rows int) error {
 }
 
 func (s *AttachStream) resizeWithCell(cols, rows int, cell *[2]int) error {
-	if cols <= 0 || rows <= 0 || s.observe || !s.isLeader() {
+	if cols <= 0 || rows <= 0 || s.observe {
+		return nil
+	}
+	// Record every controlling viewer's desired geometry so a newly promoted
+	// leader can resize Rex to its own dimensions when the previous leader detaches.
+	s.mu.Lock()
+	s.wantCols = cols
+	s.wantRows = rows
+	if cell != nil {
+		cp := *cell
+		s.wantCell = &cp
+	}
+	s.mu.Unlock()
+
+	if !s.isLeader() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -352,6 +373,17 @@ func (s *AttachStream) Close() error {
 		}
 		s.client.mu.Unlock()
 		if promoted != nil {
+			promoted.mu.Lock()
+			wCols, wRows, wCell := promoted.wantCols, promoted.wantRows, promoted.wantCell
+			curCols, curRows := promoted.term.Cols, promoted.term.Rows
+			promoted.mu.Unlock()
+			if wCols > 0 && wRows > 0 && (wCols != curCols || wRows != curRows) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if s.client.resizeBlock(ctx, s.blockID, wCols, wRows, wCell) == nil {
+					s.client.broadcastSize(s.blockID, wCols, wRows)
+				}
+				cancel()
+			}
 			promoted.triggerWake()
 		}
 		close(s.closeCh)
