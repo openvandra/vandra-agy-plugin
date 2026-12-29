@@ -48,6 +48,14 @@ case "$CMD" in
     shift || true
     case "$SUB" in
       ls)
+        if [ -f "$STATE/fail_all" ]; then
+          printf 'server unreachable\n' >&2
+          exit 1
+        fi
+        if [ -f "$STATE/bad_json" ]; then
+          printf '{"unexpected":true}\n'
+          exit 0
+        fi
         LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
         if [ -f "$STATE/live" ]; then
           printf '[{"id":"blk-1","session_id":"sess-1","label":"%s","state":"live","pid":7777,"cols":100,"rows":32,"program_status":{"state":"working","app":"antigravity","title":"Fix Rex Title","msg":"Running"}}]\n' "$LABEL"
@@ -56,12 +64,20 @@ case "$CMD" in
         fi
         ;;
       inspect)
+        if [ -f "$STATE/fail_all" ]; then
+          printf 'server unreachable\n' >&2
+          exit 1
+        fi
         LABEL=$(cat "$STATE/label" 2>/dev/null || echo "vandra-agy:s1")
         if [ -f "$STATE/live" ]; then
           printf '{"id":"blk-1","session_id":"sess-1","label":"%s","state":"live","pid":7777,"cols":100,"rows":32,"program_status":{"state":"blocked","kind":"permission","app":"antigravity","title":"Fix Rex Title","msg":"Approve bash?"}}\n' "$LABEL"
         else
           printf '{"id":"blk-1","session_id":"sess-1","label":"%s","state":"exited","exited":true,"exit_code":0}\n' "$LABEL"
         fi
+        ;;
+      call)
+        printf 'CALL:%s\n' "$*" >> "$STATE/sent.log"
+        printf '{"ok":true}\n'
         ;;
       close)
         rm -f "$STATE/live"
@@ -166,13 +182,62 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	if data, err := os.ReadFile(landed); err != nil || string(data) != "PNGDATA" {
 		t.Fatalf("Put file = (%q, %v)", string(data), err)
 	}
+	// Second Put with same filename uses a distinct private staging subdir (no overwrite/collision).
+	landed2, err := c.Put(ctx, "blk-1", "shot.png", []byte("PNGDATA2"))
+	if err != nil || landed2 == landed {
+		t.Fatalf("second Put = (%q, %v), want distinct path from %q", landed2, err, landed)
+	}
+	if fi, err := os.Stat(filepath.Dir(landed2)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("staging dir perm = (%v, %v), want 0700", fi, err)
+	}
 
-	// 5. Attach streams initial VT snapshot, live updates on Write, and Close on Kill.
+	// 5. Attach streams initial VT snapshot, enforces single-leader automatic input & resize,
+	// promotes next viewer on close, and emits Closed on Kill.
 	stream, err := c.Attach(ctx, "blk-1", herdr.AttachOptions{Cols: 100, Rows: 32})
 	if err != nil {
-		t.Fatalf("Attach: %v", err)
+		t.Fatalf("Attach leader: %v", err)
 	}
 	defer func() { _ = stream.Close() }()
+
+	follower, err := c.Attach(ctx, "blk-1", herdr.AttachOptions{Cols: 100, Rows: 32})
+	if err != nil {
+		t.Fatalf("Attach follower: %v", err)
+	}
+	defer func() { _ = follower.Close() }()
+
+	// Follower automatic query reply is dropped; leader's is forwarded.
+	if err := follower.Write([]byte("AUTO_FOLLOWER"), true); err != nil {
+		t.Fatalf("follower automatic Write: %v", err)
+	}
+	if err := stream.Write([]byte("AUTO_LEADER"), true); err != nil {
+		t.Fatalf("leader automatic Write: %v", err)
+	}
+	// Resize from leader forwards `rex block call -b blk-1 resize '{"cols":140,"rows":45}'`;
+	// follower resize is ignored.
+	if err := follower.Resize(80, 24); err != nil {
+		t.Fatalf("follower Resize: %v", err)
+	}
+	if err := stream.Resize(140, 45); err != nil {
+		t.Fatalf("leader Resize: %v", err)
+	}
+
+	sentBytes, err := os.ReadFile(filepath.Join(stateDir, "sent.log"))
+	if err != nil {
+		t.Fatalf("read sent.log: %v", err)
+	}
+	sentLog := string(sentBytes)
+	if strings.Contains(sentLog, "AUTO_FOLLOWER") {
+		t.Fatalf("non-leader automatic reply was forwarded: %s", sentLog)
+	}
+	if !strings.Contains(sentLog, "SEND:AUTO_LEADER") {
+		t.Fatalf("leader automatic reply missing: %s", sentLog)
+	}
+	if strings.Contains(sentLog, `"cols":80`) {
+		t.Fatalf("non-leader resize was forwarded: %s", sentLog)
+	}
+	if !strings.Contains(sentLog, `CALL:-b blk-1 resize {"cols":140,"rows":45}`) {
+		t.Fatalf("leader resize call missing: %s", sentLog)
+	}
 
 	events := make(chan herdr.StreamEvent, 8)
 	loopDone := make(chan error, 1)
@@ -183,10 +248,10 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 		})
 	}()
 
-	// Initial VT snapshot with Restart=true.
+	// Initial VT snapshot with Restart=true and Leader=true.
 	select {
 	case ev := <-events:
-		if !ev.Restart || !ev.HasSize || ev.Cols != 100 || !strings.Contains(string(ev.Data), "updated:hi from vandra") {
+		if !ev.Restart || !ev.HasSize || !ev.Leader || ev.Cols != 140 || !strings.Contains(string(ev.Data), "updated:AUTO_LEADER") {
 			t.Fatalf("initial event = %+v (data=%q)", ev, string(ev.Data))
 		}
 	case <-ctx.Done():
@@ -210,16 +275,47 @@ func TestRexClientEndToEndAndAttachStream(t *testing.T) {
 	}
 
 killBlock:
+	// Closing leader promotes follower so follower's automatic reply now forwards.
+	_ = stream.Close()
+	if err := <-loopDone; err != nil {
+		t.Fatalf("leader ReadLoop err after detach: %v", err)
+	}
+	if err := follower.Write([]byte("AUTO_PROMOTED"), true); err != nil {
+		t.Fatalf("promoted follower automatic Write: %v", err)
+	}
+	sentBytes, _ = os.ReadFile(filepath.Join(stateDir, "sent.log"))
+	if !strings.Contains(string(sentBytes), "SEND:AUTO_PROMOTED") {
+		t.Fatalf("promoted follower automatic reply missing: %s", string(sentBytes))
+	}
+
+	// Watch follower for Closed event on Kill.
+	fEvents := make(chan herdr.StreamEvent, 8)
+	fDone := make(chan error, 1)
+	go func() {
+		fDone <- follower.ReadLoop(ctx, func(ev herdr.StreamEvent) error {
+			fEvents <- ev
+			return nil
+		})
+	}()
+	select {
+	case <-fEvents:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for follower initial VT snapshot")
+	}
+
 	if err := c.Kill(ctx, "blk-1"); err != nil {
 		t.Fatalf("Kill: %v", err)
+	}
+	if _, err := os.Stat(landed); !os.IsNotExist(err) {
+		t.Fatalf("expected Kill to clean up staged Put file %q", landed)
 	}
 	// ReadLoop emits Closed=true after block exits.
 	deadline = time.After(3 * time.Second)
 	for {
 		select {
-		case ev := <-events:
+		case ev := <-fEvents:
 			if ev.Closed {
-				if err := <-loopDone; err != nil {
+				if err := <-fDone; err != nil {
 					t.Fatalf("ReadLoop err after close: %v", err)
 				}
 				return
@@ -227,6 +323,60 @@ killBlock:
 		case <-deadline:
 			t.Fatal("timed out waiting for Closed StreamEvent after Kill")
 		}
+	}
+}
+
+func TestRexErrorPropagationAndMalformedJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake rex test runs on unix")
+	}
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	fakeRex := writeFakeRex(t, tmp, stateDir)
+	c := NewClient(Options{Binary: fakeRex})
+	ctx := t.Context()
+
+	// 1. Get propagates error when both inspect and list fail (does not fake "finished").
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "fail_all"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(ctx, "blk-1"); err == nil {
+		t.Fatal("expected Get error when inspect and list both fail, got nil")
+	}
+	_ = os.Remove(filepath.Join(stateDir, "fail_all"))
+
+	// 2. List returns decode error on unexpected JSON payload.
+	if err := os.WriteFile(filepath.Join(stateDir, "bad_json"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.List(ctx, false, nil); err == nil {
+		t.Fatal("expected List error on unexpected JSON payload, got nil")
+	}
+	if _, err := parseBlocksJSON([]byte("not-json")); err == nil {
+		t.Fatal("expected parseBlocksJSON error on malformed JSON")
+	}
+
+	// 3. Default Put creates private unpredictable staging directory outside fixed /tmp/vandra-agy-rex-puts.
+	landed, err := c.Put(ctx, "blk-priv", "note.txt", []byte("hi"))
+	if err != nil {
+		t.Fatalf("default Put: %v", err)
+	}
+	t.Cleanup(func() {
+		c.mu.Lock()
+		root := c.putRoot
+		c.mu.Unlock()
+		if root != "" {
+			_ = os.RemoveAll(root)
+		}
+	})
+	if strings.Contains(landed, "vandra-agy-rex-puts") {
+		t.Fatalf("Put used predictable path: %q", landed)
+	}
+	if fi, err := os.Stat(filepath.Dir(filepath.Dir(landed))); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("Put root perm = (%v, %v), want 0700", fi, err)
 	}
 }
 
