@@ -82,10 +82,13 @@ type Terminal struct {
 	Foreground *Foreground       `json:"foreground"`
 }
 
-// Status is an OSC 7501 program status record.
+// Status is an OSC 7501 program status record reported by herdr-core.
 type Status struct {
-	State   string `json:"state"`
-	Message string `json:"message"`
+	State string `json:"state"`
+	Kind  string `json:"kind,omitempty"`
+	App   string `json:"app,omitempty"`
+	Title string `json:"title,omitempty"`
+	Msg   string `json:"msg,omitempty"`
 }
 
 // Foreground describes the foreground process group inside a terminal.
