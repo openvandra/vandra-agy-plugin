@@ -29,9 +29,8 @@ const (
 type Options struct {
 	Binary  string // path to rex binary (auto-discovered if empty)
 	Server  string // optional --server target (REX_SERVER)
-	Host    string // optional --host target (REX_HOST)
 	Session string // optional shared Rex session label/ID (REX_VANDRA_SESSION)
-	PutDir  string // local staging directory for terminal-put files
+	PutDir  string // optional parent directory for private terminal-put staging dirs
 }
 
 type blockMeta struct {
@@ -48,9 +47,12 @@ type blockMeta struct {
 type Client struct {
 	opts Options
 
-	mu   sync.Mutex
-	bin  string
-	meta map[string]*blockMeta // blockID -> metadata
+	mu      sync.Mutex
+	bin     string
+	putRoot string
+	putDirs map[string][]string       // blockID -> created private put staging dirs
+	meta    map[string]*blockMeta     // blockID -> metadata
+	leaders map[string][]*AttachStream // blockID -> ordered non-observe viewers; index 0 is leader
 }
 
 // NewClient constructs a Rex backend client.
@@ -58,18 +60,14 @@ func NewClient(opts Options) *Client {
 	if opts.Server == "" {
 		opts.Server = os.Getenv("REX_SERVER")
 	}
-	if opts.Host == "" {
-		opts.Host = os.Getenv("REX_HOST")
-	}
 	if opts.Session == "" {
 		opts.Session = os.Getenv("REX_VANDRA_SESSION")
 	}
-	if opts.PutDir == "" {
-		opts.PutDir = filepath.Join(os.TempDir(), "vandra-agy-rex-puts")
-	}
 	return &Client{
-		opts: opts,
-		meta: make(map[string]*blockMeta),
+		opts:    opts,
+		putDirs: make(map[string][]string),
+		meta:    make(map[string]*blockMeta),
+		leaders: make(map[string][]*AttachStream),
 	}
 }
 
@@ -136,6 +134,19 @@ func (c *Client) execRex(ctx context.Context, stdin []byte, args ...string) ([]b
 		defer cancel()
 	}
 	cmd := exec.CommandContext(runCtx, bin, c.baseArgs(args...)...)
+	// Keep Rex blocks on the local Vandra Node host where cwd, isolated account
+	// homes, transcripts, and the MCP Unix socket live.
+	if os.Getenv("REX_HOST") != "" {
+		env := os.Environ()
+		filtered := make([]string, 0, len(env))
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "REX_HOST=") {
+				continue
+			}
+			filtered = append(filtered, kv)
+		}
+		cmd.Env = filtered
+	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -200,9 +211,6 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 	} else {
 		args = append(args, "run", "-s", c.opts.Session, "--label", label, "--focus=false")
 	}
-	if c.opts.Host != "" {
-		args = append(args, "--host", c.opts.Host)
-	}
 	if opts.Cwd != "" {
 		args = append(args, "--cwd", opts.Cwd)
 	}
@@ -227,12 +235,18 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 	sessionID, blockID, pid := parseCreateJSON(out)
 	if blockID == "" && sessionID != "" {
 		// Resolve the initial block created inside the new session.
-		if bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json"); bErr == nil {
-			if blocks := parseBlocksJSON(bOut); len(blocks) > 0 {
-				blockID = blocks[0].blockID()
-				if pid == 0 {
-					pid = blocks[0].PID
-				}
+		bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json")
+		if bErr != nil {
+			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, bErr)
+		}
+		blocks, pErr := parseBlocksJSON(bOut)
+		if pErr != nil {
+			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, pErr)
+		}
+		if len(blocks) > 0 {
+			blockID = blocks[0].blockID()
+			if pid == 0 {
+				pid = blocks[0].PID
 			}
 		}
 	}
@@ -281,14 +295,14 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 	} else {
 		args = append(args, "-A")
 	}
-	if c.opts.Host != "" {
-		args = append(args, "--host", c.opts.Host)
-	}
 	out, err := c.execRex(ctx, nil, args...)
 	if err != nil {
 		return nil, err
 	}
-	rawBlocks := parseBlocksJSON(out)
+	rawBlocks, err := parseBlocksJSON(out)
+	if err != nil {
+		return nil, err
+	}
 	var terms []herdr.Terminal
 	for _, b := range rawBlocks {
 		t := c.blockToTerminal(b)
@@ -307,12 +321,14 @@ func (c *Client) List(ctx context.Context, all bool, labels map[string]string) (
 func (c *Client) Get(ctx context.Context, terminal string) (herdr.Terminal, error) {
 	out, err := c.execRex(ctx, nil, "block", "inspect", terminal, "--json")
 	if err != nil {
-		// Fall back to list scan in case block inspect requires -b or exited.
-		if list, lerr := c.List(ctx, true, nil); lerr == nil {
-			for _, t := range list {
-				if t.Address == terminal {
-					return t, nil
-				}
+		// Fall back to list scan in case the block exited or inspect requires list lookup.
+		list, lerr := c.List(ctx, true, nil)
+		if lerr != nil {
+			return herdr.Terminal{}, fmt.Errorf("rex block inspect: %w; list fallback: %v", err, lerr)
+		}
+		for _, t := range list {
+			if t.Address == terminal {
+				return t, nil
 			}
 		}
 		return herdr.Terminal{Address: terminal, State: "finished"}, nil
@@ -371,6 +387,8 @@ func (c *Client) Kill(ctx context.Context, terminal string) error {
 	c.mu.Lock()
 	m := c.meta[terminal]
 	delete(c.meta, terminal)
+	staged := c.putDirs[terminal]
+	delete(c.putDirs, terminal)
 	c.mu.Unlock()
 
 	var err error
@@ -379,12 +397,51 @@ func (c *Client) Kill(ctx context.Context, terminal string) error {
 	} else {
 		_, err = c.execRex(ctx, nil, "block", "close", terminal)
 	}
-	_ = os.RemoveAll(filepath.Join(c.opts.PutDir, sanitizeDirToken(terminal)))
+	for _, dir := range staged {
+		_ = os.RemoveAll(dir)
+	}
 	return err
 }
 
-// Put writes a pasted file beside the session and returns its path.
-func (c *Client) Put(ctx context.Context, terminal, name string, data []byte) (string, error) {
+func (c *Client) ensurePutRoot() (string, error) {
+	c.mu.Lock()
+	if c.putRoot != "" {
+		root := c.putRoot
+		c.mu.Unlock()
+		return root, nil
+	}
+	configured := c.opts.PutDir
+	c.mu.Unlock()
+
+	var root string
+	var err error
+	if configured != "" {
+		if err = os.MkdirAll(configured, 0o700); err != nil {
+			return "", err
+		}
+		root = configured
+	} else {
+		root, err = os.MkdirTemp("", "vandra-agy-rex-put-*")
+		if err != nil {
+			return "", err
+		}
+	}
+
+	c.mu.Lock()
+	if c.putRoot == "" {
+		c.putRoot = root
+	} else if configured == "" {
+		// Another goroutine created the temp root first; remove our duplicate.
+		_ = os.RemoveAll(root)
+		root = c.putRoot
+	}
+	c.mu.Unlock()
+	return root, nil
+}
+
+// Put writes a pasted file into an unpredictable private staging directory
+// using os.OpenRoot + O_EXCL to avoid symlink traversal or collisions.
+func (c *Client) Put(_ context.Context, terminal, name string, data []byte) (string, error) {
 	if len(data) > herdr.MaxPutBytes {
 		return "", fmt.Errorf("file exceeds %d bytes limit", herdr.MaxPutBytes)
 	}
@@ -392,22 +449,41 @@ func (c *Client) Put(ctx context.Context, terminal, name string, data []byte) (s
 	if base == "" || base == "." || base == ".." {
 		return "", errors.New("rex: invalid filename")
 	}
-	dir := filepath.Join(c.opts.PutDir, sanitizeDirToken(terminal))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	rootDir, err := c.ensurePutRoot()
+	if err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, base)
-	if err := os.WriteFile(dst, data, 0o600); err != nil {
+	subDir, err := os.MkdirTemp(rootDir, sanitizeDirToken(terminal)+"-*")
+	if err != nil {
 		return "", err
 	}
-	if c.opts.Host != "" {
-		remote := "/tmp/vandra-agy-" + sanitizeDirToken(terminal) + "-" + base
-		if _, err := c.execRex(ctx, nil, "cp", dst, c.opts.Host+":"+remote); err != nil {
-			return "", err
-		}
-		return remote, nil
+	root, err := os.OpenRoot(subDir)
+	if err != nil {
+		_ = os.RemoveAll(subDir)
+		return "", err
 	}
-	return dst, nil
+	defer func() { _ = root.Close() }()
+
+	f, err := root.OpenFile(base, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(subDir)
+		return "", err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		_ = os.RemoveAll(subDir)
+		return "", writeErr
+	}
+	if closeErr != nil {
+		_ = os.RemoveAll(subDir)
+		return "", closeErr
+	}
+
+	c.mu.Lock()
+	c.putDirs[terminal] = append(c.putDirs[terminal], subDir)
+	c.mu.Unlock()
+	return filepath.Join(subDir, base), nil
 }
 
 func mapRexKey(k string) string {
@@ -607,20 +683,28 @@ func parseCreateJSON(out []byte) (sessionID, blockID string, pid int) {
 	return sessionID, blockID, pid
 }
 
-func parseBlocksJSON(out []byte) []rexBlock {
+func parseBlocksJSON(out []byte) ([]rexBlock, error) {
 	trimmed := bytes.TrimSpace(out)
 	if len(trimmed) == 0 {
-		return nil
+		return nil, nil
 	}
 	var list []rexBlock
-	if json.Unmarshal(trimmed, &list) == nil {
-		return list
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		return list, nil
 	}
-	var wrap struct {
-		Blocks []rexBlock `json:"blocks"`
+	var wrap map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &wrap); err == nil {
+		if raw, ok := wrap["blocks"]; ok {
+			var blocks []rexBlock
+			if err := json.Unmarshal(raw, &blocks); err != nil {
+				return nil, fmt.Errorf("rex blocks JSON decode: %w", err)
+			}
+			return blocks, nil
+		}
 	}
-	if json.Unmarshal(trimmed, &wrap) == nil {
-		return wrap.Blocks
+	snippet := string(trimmed)
+	if len(snippet) > 120 {
+		snippet = snippet[:120] + "…"
 	}
-	return nil
+	return nil, fmt.Errorf("rex blocks JSON: unexpected payload %q", snippet)
 }

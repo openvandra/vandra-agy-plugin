@@ -52,8 +52,7 @@ func main() {
 	var (
 		backendName = flag.String("backend", defaultBackend, "terminal backend: herdr or rex (env: VANDRA_AGY_BACKEND)")
 		rexBin      = flag.String("rex-bin", "", "path to rex CLI binary (env: REX_BIN)")
-		rexServer   = flag.String("rex-server", "", "Rex server address (env: REX_SERVER)")
-		rexHost     = flag.String("rex-host", "", "Rex remote host label/ID (env: REX_HOST)")
+		rexServer   = flag.String("rex-server", "", "local Rex server address (env: REX_SERVER)")
 		rexSession  = flag.String("rex-session", "", "optional shared Rex session label/ID (env: REX_VANDRA_SESSION)")
 	)
 	flag.Parse()
@@ -71,7 +70,6 @@ func main() {
 		rc := rex.NewClient(rex.Options{
 			Binary:  *rexBin,
 			Server:  *rexServer,
-			Host:    *rexHost,
 			Session: *rexSession,
 		})
 		plugin = agy.NewWithBackend(rexBackend{Client: rc}, self)

@@ -41,8 +41,7 @@ VANDRA_AGY_BACKEND=rex vandra --plugin agy-rex=/path/to/vandra-agy-plugin
 Rex backend options (flags or environment variables):
 - `--backend=herdr|rex` (`VANDRA_AGY_BACKEND`)
 - `--rex-bin` (`REX_BIN`) — explicit path to `rex` CLI
-- `--rex-server` (`REX_SERVER`) — connect to a specific Rex server
-- `--rex-host` (`REX_HOST`) — run AGY blocks on a specific Rex remote host
+- `--rex-server` (`REX_SERVER`) — connect to a local Rex server socket/address
 - `--rex-session` (`REX_VANDRA_SESSION`) — place all Vandra AGY blocks inside one shared Rex session instead of one Rex session per conversation
 
 ## Verify with Vandra
