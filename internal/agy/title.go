@@ -183,9 +183,9 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 		p.mu.Unlock()
 	}
 
-	// 1. Check live herdr-core terminals by PID and/or conversation for instant OSC 7501 title.
-	if p.herdr != nil && (in.PID > 0 || conv != "") {
-		if terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag}); err == nil {
+	// 1. Check live backend terminals by PID and/or conversation for instant OSC 7501 title.
+	if p.backend != nil && (in.PID > 0 || conv != "") {
+		if terms, err := p.backend.List(ctx, false, map[string]string{labelAgent: agentTag}); err == nil {
 			listedLive = true
 			for _, t := range terms {
 				sid := t.Labels[labelSession]

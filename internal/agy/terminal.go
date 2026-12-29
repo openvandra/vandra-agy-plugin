@@ -26,7 +26,7 @@ const (
 type terminalViewer struct {
 	sessionID  string
 	termAddr   string
-	stream     *herdr.AttachStream
+	stream     TerminalAttachStream
 	observe    bool
 	mu         sync.Mutex
 	typing     bool
@@ -87,7 +87,7 @@ func (p *Plugin) handleTerminalAttach(ctx context.Context, params json.RawMessag
 		return nil, err
 	}
 
-	stream, err := p.herdr.Attach(ctx, sess.termAddr, herdr.AttachOptions{
+	stream, err := p.backend.Attach(ctx, sess.termAddr, herdr.AttachOptions{
 		Cols:    in.Cols,
 		Rows:    in.Rows,
 		History: in.History,
@@ -347,7 +347,7 @@ func (p *Plugin) handleTerminalPut(ctx context.Context, params json.RawMessage) 
 	if len(data) > MaxTerminalPutBytes {
 		return nil, errors.New("file exceeds 8 MiB limit")
 	}
-	landed, err := p.herdr.Put(ctx, tv.termAddr, in.Name, data)
+	landed, err := p.backend.Put(ctx, tv.termAddr, in.Name, data)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +371,7 @@ func (p *Plugin) handleTerminalStop(ctx context.Context, params json.RawMessage)
 	if tv.observe {
 		return nil, errors.New("terminal is in observe mode")
 	}
-	if err := p.herdr.Kill(ctx, tv.termAddr); err != nil {
+	if err := p.backend.Kill(ctx, tv.termAddr); err != nil {
 		return rpc.Empty{}, err
 	}
 	p.markTerminalClosed(tv.termAddr)
