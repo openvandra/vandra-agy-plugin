@@ -40,7 +40,8 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	if err != nil {
 		return nil, err
 	}
-	if info.Cols <= 0 || info.Rows <= 0 {
+	hadSize := info.Cols > 0 && info.Rows > 0
+	if !hadSize {
 		if opts.Cols > 0 && opts.Rows > 0 {
 			info.Cols, info.Rows = opts.Cols, opts.Rows
 		} else {
@@ -71,9 +72,9 @@ func (c *Client) Attach(ctx context.Context, terminal string, opts herdr.AttachO
 	}
 	c.mu.Unlock()
 
-	// Apply the leader's requested dimensions to Rex on attach so the PTY opens
-	// at the viewer's size rather than Rex's default geometry.
-	if becameLeader && opts.Cols > 0 && opts.Rows > 0 && (opts.Cols != info.Cols || opts.Rows != info.Rows) {
+	// Apply the leader's requested dimensions to Rex on attach when the block
+	// size is unknown or differs from the viewer's requested geometry.
+	if becameLeader && opts.Cols > 0 && opts.Rows > 0 && (!hadSize || opts.Cols != info.Cols || opts.Rows != info.Rows) {
 		if c.resizeBlock(ctx, terminal, opts.Cols, opts.Rows, nil) == nil {
 			c.broadcastSize(terminal, opts.Cols, opts.Rows)
 		}
@@ -189,10 +190,20 @@ func (s *AttachStream) ReadLoop(ctx context.Context, onEvent func(herdr.StreamEv
 				return true, err
 			}
 		}
-		// Check exit after emitting any final screen snapshot so viewers never
-		// lose the process's final output before the closed event.
+		// Check exit after emitting any screen snapshot, and perform one final
+		// capture before closing so output written right before exit isn't lost.
 		if checkExit {
 			if proc, perr := s.client.fetchProcess(ctx, s.blockID); perr == nil && proc != nil && proc.LastExit != nil {
+				if finalVT, ferr := s.captureVT(ctx); ferr == nil && !bytes.Equal(finalVT, lastVT) {
+					lastVT = append(lastVT[:0], finalVT...)
+					payload := finalVT
+					if !first {
+						payload = append([]byte("\x1b[H\x1b[2J"), finalVT...)
+					}
+					if err := onEvent(herdr.StreamEvent{Data: payload, Leader: leader}); err != nil {
+						return true, err
+					}
+				}
 				code := proc.LastExit.ExitCode
 				reason := herdr.CloseReason{Reason: "exited", ExitCode: &code}
 				return true, onEvent(herdr.StreamEvent{Closed: true, Reason: reason})

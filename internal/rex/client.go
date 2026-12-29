@@ -277,10 +277,16 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		// the sole initial block; in a shared session require an exact label match.
 		bOut, bErr := c.execRex(ctx, nil, "block", "ls", "-s", sessionID, "--short=false", "--json")
 		if bErr != nil {
+			if dedicated {
+				_, _ = c.execRex(ctx, nil, "kill", sessionID)
+			}
 			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, bErr)
 		}
 		blocks, pErr := parseBlocksJSON(bOut)
 		if pErr != nil {
+			if dedicated {
+				_, _ = c.execRex(ctx, nil, "kill", sessionID)
+			}
 			return herdr.Terminal{}, fmt.Errorf("rex resolve initial block for session %s: %w", sessionID, pErr)
 		}
 		if dedicated && len(blocks) == 1 {
@@ -301,6 +307,9 @@ func (c *Client) Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal
 		}
 	}
 	if blockID == "" {
+		if dedicated && sessionID != "" {
+			_, _ = c.execRex(ctx, nil, "kill", sessionID)
+		}
 		return herdr.Terminal{}, fmt.Errorf("rex: could not determine created block ID from output: %s", strings.TrimSpace(string(out)))
 	}
 
@@ -529,7 +538,14 @@ func isRexNotFound(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not found") || strings.Contains(msg, "no such block")
+	if strings.Contains(msg, "rex cli not found") {
+		return false
+	}
+	return strings.Contains(msg, "block target") ||
+		strings.Contains(msg, "no such block") ||
+		strings.Contains(msg, "block not found") ||
+		strings.Contains(msg, "session_not_found") ||
+		strings.Contains(msg, "session target")
 }
 
 // Get inspects a single Rex block and enriches it with live process, OSC 7501
@@ -797,7 +813,11 @@ func (c *Client) Read(ctx context.Context, terminal string, _ int) (string, erro
 // Send rejects the request with a blocked RPCError so prompts/steers cannot
 // accidentally answer an approval prompt; use SendForce to bypass that guard.
 func (c *Client) Send(ctx context.Context, terminal, text string) error {
-	if st, err := c.fetchProgramStatus(ctx, terminal); err == nil && st != nil && st.State == "blocked" {
+	st, err := c.fetchProgramStatus(ctx, terminal)
+	if err != nil {
+		return fmt.Errorf("rex check blocked status: %w", err)
+	}
+	if st != nil && st.State == "blocked" {
 		kind := st.Kind
 		if kind == "" {
 			kind = "blocked"
