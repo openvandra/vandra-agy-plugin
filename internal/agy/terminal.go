@@ -116,6 +116,7 @@ func (p *Plugin) handleTerminalAttach(ctx context.Context, params json.RawMessag
 	shellName := "agy"
 	err = stream.ReadLoop(ctx, func(ev herdr.StreamEvent) error {
 		if ev.Closed {
+			p.markTerminalClosed(tv.termAddr)
 			msg := map[string]any{
 				"out":     in.Out,
 				"running": false,
@@ -370,5 +371,9 @@ func (p *Plugin) handleTerminalStop(ctx context.Context, params json.RawMessage)
 	if tv.observe {
 		return nil, errors.New("terminal is in observe mode")
 	}
-	return rpc.Empty{}, p.herdr.Kill(ctx, tv.termAddr)
+	if err := p.herdr.Kill(ctx, tv.termAddr); err != nil {
+		return rpc.Empty{}, err
+	}
+	p.markTerminalClosed(tv.termAddr)
+	return rpc.Empty{}, nil
 }

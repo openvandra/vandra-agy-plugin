@@ -47,7 +47,9 @@ type sessionState struct {
 	cwd            string
 	accountID      string
 	termAddr       string
+	termClosed     bool
 	native         string
+	title          string
 	logPath        string
 	permission     string
 	launchedBypass bool
@@ -81,6 +83,7 @@ type Plugin struct {
 	sessions   map[string]*sessionState
 	models     []Model
 	acctModels map[string][]Model
+	titles     map[string]string // native conversation ID -> latest OSC 7501 title
 	signing    map[string]context.CancelFunc
 	deleting   map[string]bool
 	viewers    sync.Map // out -> *terminalViewer
@@ -97,6 +100,7 @@ func New(hc *herdr.Client, selfBinary string) *Plugin {
 		appDataDir: AppDataDir(),
 		sessions:   make(map[string]*sessionState),
 		acctModels: make(map[string][]Model),
+		titles:     make(map[string]string),
 		signing:    make(map[string]context.CancelFunc),
 		deleting:   make(map[string]bool),
 	}
@@ -218,6 +222,8 @@ func (p *Plugin) Handle(ctx context.Context, id int64, method string, params jso
 		return p.handleTerminalPut(ctx, params)
 	case "terminal-stop":
 		return p.handleTerminalStop(ctx, params)
+	case "terminal_title":
+		return p.handleTerminalTitle(ctx, params)
 	default:
 		return nil, rpc.ErrNoMethod
 	}
@@ -265,6 +271,8 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 
 	caps := []string{
 		"terminal_stream",
+		"terminal_title",
+		"titles",
 		"models",
 		"discoverModels",
 		"session_models",
@@ -396,6 +404,9 @@ func (p *Plugin) ensureTerminal(ctx context.Context, s sessionRef, cols, rows in
 				}
 				existing.permMu.Unlock()
 			}
+			p.mu.Lock()
+			existing.termClosed = false
+			p.mu.Unlock()
 			return existing, nil
 		}
 	}
@@ -466,8 +477,13 @@ spawnFresh:
 		}
 		env = p.accountEnvMap(acctHome, wrapperBin)
 	} else {
-		env = map[string]string{}
-		for _, k := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR"} {
+		env = map[string]string{
+			"AGY_CLI_OSC7501": "on",
+		}
+		for _, k := range []string{
+			"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR",
+			"AGY_CLI_OSC7501", "AGY_CLI_OSC7501_MESSAGES",
+		} {
 			if v := os.Getenv(k); v != "" {
 				env[k] = v
 			}
@@ -613,6 +629,9 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 readyLoop:
 	for {
 		termInfo, gerr := p.herdr.Get(ctx, st.termAddr)
+		if gerr == nil {
+			p.recordStatusTitle(st, st.native, termInfo.Status)
+		}
 		blocked := gerr == nil && termInfo.Status != nil && termInfo.Status.State == "blocked"
 		if screen, err := p.herdr.Read(ctx, st.termAddr, 0); err == nil {
 			ss := AnalyzeScreen(screen)
@@ -812,6 +831,7 @@ readyLoop:
 		if err != nil || termInfo.State != "live" {
 			return &rpc.KindError{Kind: "transient", Message: "agy terminal exited during turn"}
 		}
+		p.recordStatusTitle(st, nativeID, termInfo.Status)
 		screen, err := p.herdr.Read(ctx, st.termAddr, 0)
 		if ctx.Err() != nil {
 			return cancelTurn()
@@ -1174,6 +1194,11 @@ func (p *Plugin) handleRead(params json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if in.Project && len(read) > 0 {
+			if title := p.resolveTitleForTranscript(in.Range.Path); title != "" {
+				read[len(read)-1].Title = title
+			}
+		}
 	case in.Lines != nil:
 		read = make([]rpc.LineRead, 0, len(in.Lines.Lines))
 		state := &TranscriptState{}
@@ -1216,6 +1241,8 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 	pos := int64(in.Range.From)
 	to := int64(in.Range.To)
 	maxBytes := int64(in.Range.MaxBytes)
+	dbChecked := false
+	lastTitle := ""
 	for {
 		lines, nextPos, err := ReadRange(in.Range.Path, pos, to, in.Range.MaxLines, maxBytes, in.Project, meter)
 		if err != nil {
@@ -1223,6 +1250,17 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 		}
 		if len(lines) == 0 {
 			return nil
+		}
+		if in.Project {
+			title := p.liveTitleForTranscript(in.Range.Path)
+			if title == "" && !dbChecked {
+				dbChecked = true
+				title = p.dbTitleForTranscript(in.Range.Path)
+			}
+			if title != "" && title != lastTitle {
+				lines[len(lines)-1].Title = title
+				lastTitle = title
+			}
 		}
 		select {
 		case <-room:
@@ -1560,6 +1598,9 @@ func (p *Plugin) handleStopSession(ctx context.Context, params json.RawMessage) 
 	p.mu.Lock()
 	st := p.sessions[s.ID]
 	delete(p.sessions, s.ID)
+	if st != nil && st.native != "" {
+		delete(p.titles, st.native)
+	}
 	p.mu.Unlock()
 	if st != nil && st.termAddr != "" {
 		return p.herdr.Kill(ctx, st.termAddr)
@@ -1591,6 +1632,7 @@ func (p *Plugin) handleStopResting(ctx context.Context) error {
 	}
 	p.mu.Lock()
 	clear(p.sessions)
+	clear(p.titles)
 	p.mu.Unlock()
 	return nil
 }

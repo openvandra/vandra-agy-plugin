@@ -854,6 +854,7 @@ func (p *Plugin) accountEnvMap(acctHome, wrapperBin string) map[string]string {
 	env := map[string]string{
 		"HOME":                             acctHome,
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+		"AGY_CLI_OSC7501":                  "on",
 		"ANTIGRAVITY_APP_DATA_DIR":         filepath.Join(acctHome, ".gemini", "antigravity-cli"),
 		"ANTIGRAVITY_GEMINI_DIR":           filepath.Join(acctHome, ".gemini"),
 		"JETSKI_APP_DATA_DIR":              filepath.Join(acctHome, ".gemini", "antigravity-cli"),
@@ -866,6 +867,12 @@ func (p *Plugin) accountEnvMap(acctHome, wrapperBin string) map[string]string {
 		"XDG_DATA_HOME":             filepath.Join(acctHome, ".local", "share"),
 		"XDG_CACHE_HOME":            filepath.Join(acctHome, ".cache"),
 		"XDG_STATE_HOME":            filepath.Join(acctHome, ".local", "state"),
+	}
+	if v, ok := envLookup(baseEnv, "AGY_CLI_OSC7501"); ok && v != "" {
+		env["AGY_CLI_OSC7501"] = v
+	}
+	if v, ok := envLookup(baseEnv, "AGY_CLI_OSC7501_MESSAGES"); ok && v != "" {
+		env["AGY_CLI_OSC7501_MESSAGES"] = v
 	}
 	if wrapOS == "linux" {
 		env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/dev/null"
