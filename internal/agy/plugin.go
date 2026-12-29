@@ -1237,7 +1237,8 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 	pos := int64(in.Range.From)
 	to := int64(in.Range.To)
 	maxBytes := int64(in.Range.MaxBytes)
-	titleChecked := false
+	dbChecked := false
+	lastTitle := ""
 	for {
 		lines, nextPos, err := ReadRange(in.Range.Path, pos, to, in.Range.MaxLines, maxBytes, in.Project, meter)
 		if err != nil {
@@ -1246,10 +1247,15 @@ func (p *Plugin) handleStream(ctx context.Context, callID int64, params json.Raw
 		if len(lines) == 0 {
 			return nil
 		}
-		if in.Project && !titleChecked {
-			titleChecked = true
-			if title := p.resolveTitleForTranscript(in.Range.Path); title != "" {
+		if in.Project {
+			title := p.liveTitleForTranscript(in.Range.Path)
+			if title == "" && !dbChecked {
+				dbChecked = true
+				title = p.dbTitleForTranscript(in.Range.Path)
+			}
+			if title != "" && title != lastTitle {
 				lines[len(lines)-1].Title = title
+				lastTitle = title
 			}
 		}
 		select {
@@ -1588,6 +1594,9 @@ func (p *Plugin) handleStopSession(ctx context.Context, params json.RawMessage) 
 	p.mu.Lock()
 	st := p.sessions[s.ID]
 	delete(p.sessions, s.ID)
+	if st != nil && st.native != "" {
+		delete(p.titles, st.native)
+	}
 	p.mu.Unlock()
 	if st != nil && st.termAddr != "" {
 		return p.herdr.Kill(ctx, st.termAddr)
@@ -1619,6 +1628,7 @@ func (p *Plugin) handleStopResting(ctx context.Context) error {
 	}
 	p.mu.Lock()
 	clear(p.sessions)
+	clear(p.titles)
 	p.mu.Unlock()
 	return nil
 }

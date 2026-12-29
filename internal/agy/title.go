@@ -77,31 +77,79 @@ func conversationFromTranscriptPath(path string) (appDataDir, native string) {
 	return filepath.Dir(brainDir), convID
 }
 
-// resolveTitleForTranscript returns the best known title for a transcript path,
-// preferring live OSC 7501 titles over AGY's conversation_summaries.db.
-func (p *Plugin) resolveTitleForTranscript(path string) string {
-	appDir, native := conversationFromTranscriptPath(path)
-	if native == "" {
-		return ""
+// markTerminalClosed clears active terminal state and evicts any cached live
+// OSC 7501 title for the exited/stopped terminal so future reads fall back to
+// AGY's conversation_summaries.db.
+func (p *Plugin) markTerminalClosed(termAddr string) {
+	if termAddr == "" {
+		return
 	}
 	p.mu.Lock()
-	title := p.titles[native]
-	if title == "" {
-		for _, st := range p.sessions {
-			if st.native == native && st.title != "" {
-				title = st.title
-				break
+	for _, st := range p.sessions {
+		if st.termAddr == termAddr {
+			st.termAddr = ""
+			st.title = ""
+			if st.native != "" {
+				delete(p.titles, st.native)
 			}
 		}
 	}
 	p.mu.Unlock()
-	if title != "" {
-		return title
+}
+
+// liveTitleForNative returns the cached live OSC 7501 title for native only
+// while an active terminal session for native exists in memory. Otherwise it
+// evicts any stale cached entry and returns "".
+func (p *Plugin) liveTitleForNative(native string) string {
+	if native == "" {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var active *sessionState
+	for _, st := range p.sessions {
+		if st.native == native && st.termAddr != "" {
+			active = st
+			break
+		}
+	}
+	if active == nil {
+		delete(p.titles, native)
+		return ""
+	}
+	if t := p.titles[native]; t != "" {
+		return t
+	}
+	return active.title
+}
+
+// liveTitleForTranscript returns the in-memory live OSC 7501 title for a
+// transcript path without touching SQLite.
+func (p *Plugin) liveTitleForTranscript(path string) string {
+	_, native := conversationFromTranscriptPath(path)
+	return p.liveTitleForNative(native)
+}
+
+// dbTitleForTranscript queries AGY's conversation_summaries.db for a transcript path.
+func (p *Plugin) dbTitleForTranscript(path string) string {
+	appDir, native := conversationFromTranscriptPath(path)
+	if native == "" {
+		return ""
 	}
 	if appDir == "" {
 		appDir = p.appDataDir
 	}
 	return lookupSummaryDBTitle(context.Background(), appDir, native)
+}
+
+// resolveTitleForTranscript returns the best known title for a transcript path,
+// preferring live OSC 7501 titles from active terminals over AGY's
+// conversation_summaries.db.
+func (p *Plugin) resolveTitleForTranscript(path string) string {
+	if title := p.liveTitleForTranscript(path); title != "" {
+		return title
+	}
+	return p.dbTitleForTranscript(path)
 }
 
 func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage) (any, error) {
@@ -115,10 +163,13 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 	conv := strings.TrimSpace(in.Conversation)
 	var title string
 	var accountID string
+	listedLive := false
+	matchedLive := false
 
 	// 1. Check live herdr-core terminals by PID and/or conversation for instant OSC 7501 title.
 	if p.herdr != nil && (in.PID > 0 || conv != "") {
 		if terms, err := p.herdr.List(ctx, false, map[string]string{labelAgent: agentTag}); err == nil {
+			listedLive = true
 			for _, t := range terms {
 				sid := t.Labels[labelSession]
 				var stNative string
@@ -132,6 +183,7 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 				if !matchPID || !matchConv {
 					continue
 				}
+				matchedLive = true
 				if conv == "" && stNative != "" {
 					conv = stNative
 				}
@@ -151,27 +203,30 @@ func (p *Plugin) handleTerminalTitle(ctx context.Context, params json.RawMessage
 		}
 	}
 
-	// 2. Check in-memory OSC 7501 title cache and session account mapping.
+	// 2. Check in-memory OSC 7501 title cache (only if still live) and session account mapping.
 	if conv != "" {
 		p.mu.Lock()
-		if title == "" {
-			title = p.titles[conv]
-		}
-		if accountID == "" || title == "" {
+		if listedLive && !matchedLive {
+			delete(p.titles, conv)
 			for _, st := range p.sessions {
-				if st.native != conv {
-					continue
+				if st.native == conv {
+					st.termAddr = ""
+					st.title = ""
 				}
-				if accountID == "" {
+			}
+		}
+		if accountID == "" {
+			for _, st := range p.sessions {
+				if st.native == conv && st.accountID != "" {
 					accountID = st.accountID
+					break
 				}
-				if title == "" && st.title != "" {
-					title = st.title
-				}
-				break
 			}
 		}
 		p.mu.Unlock()
+		if title == "" {
+			title = p.liveTitleForNative(conv)
+		}
 	}
 
 	// 3. Fall back to AGY's conversation_summaries.db in the session's app data dir,

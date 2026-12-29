@@ -222,6 +222,15 @@ func TestOSC7501EnvAndTitleSyncAcrossReadAndTerminalTitle(t *testing.T) {
 		if got := p.resolveTitleForTranscript(tp2); got != "Refreshed DB Title" {
 			t.Fatalf("refreshed DB fallback title = %q, want %q", got, "Refreshed DB Title")
 		}
+		// Evict stale live title when terminal exits so renamed DB title wins.
+		seedLive := exec.Command(sqliteBin, dbPath, `INSERT INTO conversation_summaries VALUES('conv-osc-1', 'Renamed Elsewhere DB Title');`)
+		if out, err := seedLive.CombinedOutput(); err != nil {
+			t.Fatalf("seed conv-osc-1 db: %v (%s)", err, string(out))
+		}
+		p.markTerminalClosed(st.termAddr)
+		if got := p.resolveTitleForTranscript(tp); got != "Renamed Elsewhere DB Title" {
+			t.Fatalf("title after terminal closed = %q, want %q", got, "Renamed Elsewhere DB Title")
+		}
 		// Isolated-account fallback in handleTerminalTitle when no live terminal matches.
 		acctDataDir := p.accountDataDir("acct-iso")
 		if acctDataDir != "" && acctDataDir != appData {
