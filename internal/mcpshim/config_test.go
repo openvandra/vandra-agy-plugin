@@ -37,3 +37,34 @@ func TestBridgeReusesOnlyMatchingConfiguration(t *testing.T) {
 		t.Fatal("recreated missing file")
 	}
 }
+
+func TestBridgeConcurrentFirstInstallAfterFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "config/plugins"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := installBridge(root, map[string][]byte{"missing/file": nil}); err == nil {
+		t.Fatal("expected write failure")
+	}
+	if _, err := root.Lstat(bridgeDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("published partial bridge")
+	}
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- EnsureAGYPluginConfigAt(dir, "/fixture/plugin") }()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "config"))
+	if err != nil || len(entries) != 1 {
+		t.Fatal("staging directory leaked")
+	}
+}

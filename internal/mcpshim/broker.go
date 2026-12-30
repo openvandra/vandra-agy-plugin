@@ -337,50 +337,76 @@ func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
 			return errBridgeConflict
 		}
 	}
-	const dir = "config/plugins/vandra-bridge"
-	err = root.Mkdir(dir, 0700)
-	existing := errors.Is(err, os.ErrExist)
-	if err != nil && !existing {
-		return err
-	}
-	info, err := root.Lstat(dir)
-	if err != nil || !info.IsDir() {
-		return errBridgeConflict
-	}
-	bridge, err := root.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer bridge.Close()
 	files := map[string][]byte{
 		"plugin.json":     []byte("{\n  \"name\": \"vandra-bridge\"\n}\n"),
 		"mcp_config.json": append(mcpCfg, '\n'),
 	}
-	if existing {
-		entries, err := fs.ReadDir(bridge.FS(), ".")
-		if err != nil || len(entries) != len(files) {
-			return errBridgeConflict
-		}
-		for name, want := range files {
-			info, err := bridge.Lstat(name)
-			if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
-				return errBridgeConflict
-			}
-			data, err := bridge.ReadFile(name)
-			if err != nil || !bytes.Equal(data, want) {
-				return errBridgeConflict
-			}
-		}
-		return nil
+	return installBridge(root, files)
+}
+
+const bridgeDir = "config/plugins/vandra-bridge"
+
+func installBridge(root *os.Root, files map[string][]byte) error {
+	if _, err := root.Lstat(bridgeDir); !errors.Is(err, os.ErrNotExist) {
+		return matchBridge(root, files)
 	}
-	for _, name := range []string{"mcp_config.json", "plugin.json"} {
-		file, err := bridge.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Keep incomplete installs outside the directory scanned by the CLI.
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	staging := "config/.vandra-bridge-" + hex.EncodeToString(id[:])
+	if err := root.Mkdir(staging, 0700); err != nil {
+		return err
+	}
+	defer root.Remove(staging)
+	for name, data := range files {
+		path := filepath.Join(staging, name)
+		file, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			return err
 		}
-		_, writeErr := file.Write(files[name])
+		defer root.Remove(path)
+		_, writeErr := file.Write(data)
 		if err := errors.Join(writeErr, file.Close()); err != nil {
 			return err
+		}
+	}
+	if _, err := root.Lstat(bridgeDir); !errors.Is(err, os.ErrNotExist) {
+		return matchBridge(root, files)
+	}
+	if err := root.Rename(staging, bridgeDir); err != nil {
+		// A competing installer may have published a complete bridge first.
+		if _, statErr := root.Lstat(bridgeDir); statErr != nil {
+			return err
+		}
+		return matchBridge(root, files)
+	}
+	return nil
+}
+
+func matchBridge(root *os.Root, files map[string][]byte) error {
+	info, err := root.Lstat(bridgeDir)
+	if err != nil || !info.IsDir() {
+		return errBridgeConflict
+	}
+	bridge, err := root.OpenRoot(bridgeDir)
+	if err != nil {
+		return err
+	}
+	defer bridge.Close()
+	entries, err := fs.ReadDir(bridge.FS(), ".")
+	if err != nil || len(entries) != len(files) {
+		return errBridgeConflict
+	}
+	for name, want := range files {
+		info, err := bridge.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
+			return errBridgeConflict
+		}
+		data, err := bridge.ReadFile(name)
+		if err != nil || !bytes.Equal(data, want) {
+			return errBridgeConflict
 		}
 	}
 	return nil
