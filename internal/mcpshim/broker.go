@@ -309,11 +309,6 @@ func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
 	if geminiDir == "" {
 		return errors.New("empty gemini directory")
 	}
-	unlock, err := lockBridgeConfig(geminiDir)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	mcpCfg, err := json.MarshalIndent(map[string]any{
 		"mcpServers": map[string]any{
 			"vandra": map[string]any{
@@ -377,12 +372,18 @@ func installBridge(root *os.Root, files map[string][]byte) error {
 			return err
 		}
 	}
-	if _, err := root.Lstat(bridgeDir); !errors.Is(err, os.ErrNotExist) {
-		return matchBridge(root, files)
+	config, err := root.Open("config")
+	if err != nil {
+		return err
 	}
-	if err := root.Rename(staging, bridgeDir); err != nil {
-		// A competing installer may have published a complete bridge first.
-		if _, statErr := root.Lstat(bridgeDir); statErr != nil {
+	defer config.Close()
+	plugins, err := root.Open("config/plugins")
+	if err != nil {
+		return err
+	}
+	defer plugins.Close()
+	if err := publishBridge(config, filepath.Base(staging), plugins); err != nil {
+		if !errors.Is(err, os.ErrExist) {
 			return err
 		}
 		return matchBridge(root, files)

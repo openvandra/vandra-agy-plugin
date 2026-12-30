@@ -64,7 +64,24 @@ func TestBridgeConcurrentFirstInstallAfterFailedWrite(t *testing.T) {
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, "config"))
-	if err != nil || len(entries) != 2 {
+	if err != nil || len(entries) != 1 {
 		t.Fatal("staging directory leaked")
+	}
+}
+
+func TestPublishPreservesCompetingEmptyDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"staging", "vandra-bridge"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	if err := publishBridge(parent, "staging", parent); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected existing directory, got %v", err)
 	}
 }
