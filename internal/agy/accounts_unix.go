@@ -835,7 +835,9 @@ func (p *Plugin) prepareAccountHome(id string) (acctDir, acctHome, settingsDir, 
 		}
 	}
 	if p.selfBinary != "" {
-		_ = mcpshim.EnsureAGYPluginConfigAt(filepath.Join(acctHome, ".gemini"), p.selfBinary)
+		if err := mcpshim.EnsureAGYPluginConfigAt(filepath.Join(acctHome, ".gemini"), p.selfBinary); err != nil {
+			return "", "", "", "", err
+		}
 	}
 	if p.effectiveWrapOS() == "darwin" && realHome != "" {
 		wrapperBin, err = p.prepareDarwinWrappers(acctDir, acctHome)
