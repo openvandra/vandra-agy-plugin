@@ -6,6 +6,7 @@ package mcpshim
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -307,14 +309,6 @@ func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
 	if geminiDir == "" {
 		return errors.New("empty gemini directory")
 	}
-	pluginDir := filepath.Join(geminiDir, "config", "plugins", "vandra-bridge")
-	if err := os.MkdirAll(pluginDir, 0o700); err != nil {
-		return err
-	}
-	manifest := []byte("{\n  \"name\": \"vandra-bridge\"\n}\n")
-	if err := writeIfChanged(filepath.Join(pluginDir, "plugin.json"), manifest); err != nil {
-		return err
-	}
 	mcpCfg, err := json.MarshalIndent(map[string]any{
 		"mcpServers": map[string]any{
 			"vandra": map[string]any{
@@ -326,12 +320,102 @@ func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
 	if err != nil {
 		return err
 	}
-	return writeIfChanged(filepath.Join(pluginDir, "mcp_config.json"), append(mcpCfg, '\n'))
+	if err := os.MkdirAll(geminiDir, 0o700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(geminiDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, parent := range []string{"config", "config/plugins"} {
+		if err := root.Mkdir(parent, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		info, err := root.Lstat(parent)
+		if err != nil || !info.IsDir() {
+			return errBridgeConflict
+		}
+	}
+	files := map[string][]byte{
+		"plugin.json":     []byte("{\n  \"name\": \"vandra-bridge\"\n}\n"),
+		"mcp_config.json": append(mcpCfg, '\n'),
+	}
+	return installBridge(root, files)
 }
 
-func writeIfChanged(path string, content []byte) error {
-	if cur, err := os.ReadFile(path); err == nil && string(cur) == string(content) {
-		return nil
+const bridgeDir = "config/plugins/vandra-bridge"
+
+func installBridge(root *os.Root, files map[string][]byte) error {
+	if _, err := root.Lstat(bridgeDir); !errors.Is(err, os.ErrNotExist) {
+		return matchBridge(root, files)
 	}
-	return os.WriteFile(path, content, 0o600)
+	// Keep incomplete installs outside the directory scanned by the CLI.
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	staging := "config/.vandra-bridge-" + hex.EncodeToString(id[:])
+	if err := root.Mkdir(staging, 0700); err != nil {
+		return err
+	}
+	defer root.Remove(staging)
+	for name, data := range files {
+		path := filepath.Join(staging, name)
+		file, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		defer root.Remove(path)
+		_, writeErr := file.Write(data)
+		if err := errors.Join(writeErr, file.Close()); err != nil {
+			return err
+		}
+	}
+	config, err := root.Open("config")
+	if err != nil {
+		return err
+	}
+	defer config.Close()
+	plugins, err := root.Open("config/plugins")
+	if err != nil {
+		return err
+	}
+	defer plugins.Close()
+	if err := publishBridge(config, filepath.Base(staging), plugins); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return matchBridge(root, files)
+	}
+	return nil
 }
+
+func matchBridge(root *os.Root, files map[string][]byte) error {
+	info, err := root.Lstat(bridgeDir)
+	if err != nil || !info.IsDir() {
+		return errBridgeConflict
+	}
+	bridge, err := root.OpenRoot(bridgeDir)
+	if err != nil {
+		return err
+	}
+	defer bridge.Close()
+	entries, err := fs.ReadDir(bridge.FS(), ".")
+	if err != nil || len(entries) != len(files) {
+		return errBridgeConflict
+	}
+	for name, want := range files {
+		info, err := bridge.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(want)) {
+			return errBridgeConflict
+		}
+		data, err := bridge.ReadFile(name)
+		if err != nil || !bytes.Equal(data, want) {
+			return errBridgeConflict
+		}
+	}
+	return nil
+}
+
+var errBridgeConflict = errors.New("existing vandra-bridge configuration differs from this plugin")

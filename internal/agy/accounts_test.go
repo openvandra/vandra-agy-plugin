@@ -119,6 +119,8 @@ func localAccountProvider(id string) *ProviderRef {
 func TestMultiAccountSignInProbeModelsLimitsDeleteAndRecovery(t *testing.T) {
 	tmp := t.TempDir()
 	realHome := filepath.Join(tmp, "realhome")
+	t.Setenv("HOME", realHome)
+	t.Setenv("ANTIGRAVITY_GEMINI_DIR", filepath.Join(realHome, ".gemini"))
 	defaultData := filepath.Join(realHome, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(defaultData, 0o700); err != nil {
 		t.Fatal(err)

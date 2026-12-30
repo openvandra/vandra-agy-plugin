@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,8 +269,15 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("start MCP broker: %w", err)
 	}
 	if p.selfBinary != "" {
-		if err := mcpshim.EnsureAGYPluginConfig(p.selfBinary); err != nil {
-			log.Printf("vandra-agy-plugin: warning: could not write agy MCP plugin config: %v", err)
+		var configErr error
+		if p.realHome != "" {
+			configErr = mcpshim.EnsureAGYPluginConfigAt(filepath.Join(p.realHome, ".gemini"), p.selfBinary)
+		} else {
+			configErr = mcpshim.EnsureAGYPluginConfig(p.selfBinary)
+		}
+		if configErr != nil {
+			_ = broker.Close()
+			return nil, fmt.Errorf("prepare MCP bridge: %w", configErr)
 		}
 	}
 	p.dir = in.Dir
