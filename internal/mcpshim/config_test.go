@@ -64,7 +64,7 @@ func TestBridgeConcurrentFirstInstallAfterFailedWrite(t *testing.T) {
 		}
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, "config"))
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) != 2 {
 		t.Fatal("staging directory leaked")
 	}
 }

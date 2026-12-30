@@ -309,6 +309,11 @@ func EnsureAGYPluginConfigAt(geminiDir, selfBinary string) error {
 	if geminiDir == "" {
 		return errors.New("empty gemini directory")
 	}
+	unlock, err := lockBridgeConfig(geminiDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	mcpCfg, err := json.MarshalIndent(map[string]any{
 		"mcpServers": map[string]any{
 			"vandra": map[string]any{
