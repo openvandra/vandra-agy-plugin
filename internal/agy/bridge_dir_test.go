@@ -20,12 +20,18 @@ func TestDefaultBridgeDirectory(t *testing.T) {
 	if err := mcpshim.EnsureAGYPluginConfigAt(shared, "/other/plugin"); err != nil {
 		t.Fatal(err)
 	}
+	settings := []string{"config/mcp_config.json", "config/plugins/personal", "GEMINI.md", "AGENTS.md"}
+	for _, name := range settings {
+		if err := os.WriteFile(filepath.Join(shared, name), []byte("personal"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dir := t.TempDir()
 	params, err := json.Marshal(map[string]any{"protocol": rpc.Protocol, "dir": dir, "program": "agy"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, binary := range []string{"/one/plugin", "/two/plugin"} {
+	for _, binary := range []string{"/one/plugin", "/two/plugin", "/one/plugin"} {
 		p := New(nil, binary)
 		if _, err := p.handleInitialize(params); err != nil {
 			t.Fatal(err)
@@ -36,6 +42,12 @@ func TestDefaultBridgeDirectory(t *testing.T) {
 			t.Fatal("CLI data directory changed")
 		}
 		bridge := env["ANTIGRAVITY_GEMINI_DIR"]
+		for _, name := range settings {
+			target, err := os.Readlink(filepath.Join(bridge, name))
+			if err != nil || target != filepath.Join(shared, name) {
+				t.Fatalf("missing user setting %s: %v", name, err)
+			}
+		}
 		if _, err := os.Stat(filepath.Join(bridge, "config", "plugins", "vandra-bridge", "mcp_config.json")); err != nil {
 			t.Fatal(err)
 		}

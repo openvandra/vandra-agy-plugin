@@ -291,12 +291,16 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 	}
 	if p.selfBinary != "" {
 		bridgeDir := os.Getenv("ANTIGRAVITY_GEMINI_DIR")
-		if bridgeDir == "" {
+		private := bridgeDir == ""
+		if private {
 			// Separate installations may use different shim executables on the same Node.
 			binaryID := sha256.Sum256([]byte(p.selfBinary))
 			bridgeDir = filepath.Join(in.Dir, "gemini", fmt.Sprintf("%x", binaryID[:12]))
 		}
 		configErr := mcpshim.EnsureAGYPluginConfigAt(bridgeDir, p.selfBinary)
+		if configErr == nil && private {
+			configErr = linkGeminiSettings(bridgeDir)
+		}
 		if configErr != nil {
 			_ = broker.Close()
 			return nil, fmt.Errorf("prepare MCP bridge: %w", configErr)
