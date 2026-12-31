@@ -85,7 +85,7 @@ func RunShim(in io.Reader, out io.Writer, getenv func(string) string) error {
 					},
 					"serverInfo": map[string]any{
 						"name":    "vandra-bridge",
-						"version": "0.1.0",
+						"version": "0.1.1",
 					},
 				},
 			}); err != nil {

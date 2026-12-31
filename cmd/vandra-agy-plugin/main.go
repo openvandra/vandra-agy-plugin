@@ -20,7 +20,7 @@ import (
 	"github.com/openvandra/vandra-agy-plugin/internal/rpc"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 type rexBackend struct {
 	*rex.Client
