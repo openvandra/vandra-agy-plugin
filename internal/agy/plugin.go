@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,7 @@ type Plugin struct {
 	program    string
 	selfBinary string
 	appDataDir string
+	bridgeDir  string
 	detached   bool
 
 	// Overridable in tests for deterministic isolated-account testing.
@@ -238,6 +240,25 @@ func (p *Plugin) Handle(ctx context.Context, id int64, method string, params jso
 	}
 }
 
+func (p *Plugin) defaultSessionEnv() map[string]string {
+	env := map[string]string{"AGY_CLI_OSC7501": "on"}
+	for _, k := range []string{"AGY_CLI_OSC7501", "AGY_CLI_OSC7501_MESSAGES", "JETSKI_APP_DATA_DIR"} {
+		if v := os.Getenv(k); v != "" {
+			env[k] = v
+		}
+	}
+	// The CLI and transcript reader must use the same data root even with a private bridge.
+	if p.appDataDir != "" {
+		env["ANTIGRAVITY_APP_DATA_DIR"] = p.appDataDir
+	}
+	if p.bridgeDir != "" {
+		env["ANTIGRAVITY_GEMINI_DIR"] = p.bridgeDir
+	} else if dir := os.Getenv("ANTIGRAVITY_GEMINI_DIR"); dir != "" {
+		env["ANTIGRAVITY_GEMINI_DIR"] = dir
+	}
+	return env
+}
+
 func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 	var in struct {
 		Protocol int      `json:"protocol"`
@@ -269,16 +290,22 @@ func (p *Plugin) handleInitialize(params json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("start MCP broker: %w", err)
 	}
 	if p.selfBinary != "" {
-		var configErr error
-		if p.realHome != "" {
-			configErr = mcpshim.EnsureAGYPluginConfigAt(filepath.Join(p.realHome, ".gemini"), p.selfBinary)
-		} else {
-			configErr = mcpshim.EnsureAGYPluginConfig(p.selfBinary)
+		bridgeDir := os.Getenv("ANTIGRAVITY_GEMINI_DIR")
+		private := bridgeDir == ""
+		if private {
+			// Separate installations may use different shim executables on the same Node.
+			binaryID := sha256.Sum256([]byte(p.selfBinary))
+			bridgeDir = filepath.Join(in.Dir, "gemini", fmt.Sprintf("%x", binaryID[:12]))
+		}
+		configErr := mcpshim.EnsureAGYPluginConfigAt(bridgeDir, p.selfBinary)
+		if configErr == nil && private {
+			configErr = linkGeminiSettings(bridgeDir)
 		}
 		if configErr != nil {
 			_ = broker.Close()
 			return nil, fmt.Errorf("prepare MCP bridge: %w", configErr)
 		}
+		p.bridgeDir = bridgeDir
 	}
 	p.dir = in.Dir
 	p.program = program
@@ -493,17 +520,7 @@ spawnFresh:
 		}
 		env = p.accountEnvMap(acctHome, wrapperBin)
 	} else {
-		env = map[string]string{
-			"AGY_CLI_OSC7501": "on",
-		}
-		for _, k := range []string{
-			"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_GEMINI_DIR", "JETSKI_APP_DATA_DIR",
-			"AGY_CLI_OSC7501", "AGY_CLI_OSC7501_MESSAGES",
-		} {
-			if v := os.Getenv(k); v != "" {
-				env[k] = v
-			}
-		}
+		env = p.defaultSessionEnv()
 	}
 	var token string
 	if p.broker != nil {
