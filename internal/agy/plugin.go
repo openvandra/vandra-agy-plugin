@@ -655,7 +655,7 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 	// directory the user opened in Vandra, and bridge any other dialog.
 	waitReady := time.NewTimer(20 * time.Second)
 	defer waitReady.Stop()
-	readyTick := time.NewTicker(200 * time.Millisecond)
+	readyTick := time.NewTicker(readyPollStep)
 	defer readyTick.Stop()
 	trustSent := false
 	readyDialogSig := ""
@@ -681,7 +681,9 @@ readyLoop:
 						}
 					}
 				}
-			} else if (ss.InputBox || ss.Idle) && !blocked && ParseCurrentMode(screen) != "" {
+			} else if !blocked && (ss.InputBox || ss.Idle) && ParseCurrentMode(screen) != "" {
+				break readyLoop
+			} else if gerr == nil && isNonModalBlockedStatus(termInfo.Status) && screenReadyForInput(ss) {
 				break readyLoop
 			}
 		}
@@ -698,11 +700,11 @@ readyLoop:
 	// matches the requested Vandra permission (AGY switches modes via shift+tab,
 	// and defaults to "auto" on startup when --mode is omitted).
 	if in.Session.Model != "" && in.Session.Model != st.model {
-		_ = p.backend.Send(ctx, st.termAddr, "/model "+in.Session.Model)
+		_ = p.sendText(ctx, in.Out, st.termAddr, "/model "+in.Session.Model)
 		st.model = in.Session.Model
 	}
 	if in.Session.Effort != "" && in.Session.Effort != st.effort {
-		_ = p.backend.Send(ctx, st.termAddr, "/effort "+in.Session.Effort)
+		_ = p.sendText(ctx, in.Out, st.termAddr, "/effort "+in.Session.Effort)
 		st.effort = in.Session.Effort
 	}
 	wantPerm := in.Session.Permission
@@ -745,7 +747,7 @@ readyLoop:
 			promptText += f.Path
 		}
 	}
-	if err := p.backend.Send(ctx, st.termAddr, promptText); err != nil {
+	if err := p.sendText(ctx, in.Out, st.termAddr, promptText); err != nil {
 		return err
 	}
 
@@ -802,7 +804,7 @@ readyLoop:
 	var idleSince time.Time
 	lastDialogSig := ""
 	started := time.Now()
-	poll := time.NewTicker(250 * time.Millisecond)
+	poll := time.NewTicker(turnPollStep)
 	defer poll.Stop()
 
 	flushTranscript := func() {
@@ -900,16 +902,17 @@ readyLoop:
 			}
 			continue
 		}
+		nonModalBlocked := isNonModalBlockedStatus(termInfo.Status) && screenReadyForInput(ss)
 		isIdle := ss.Idle || statusState == "idle" || statusState == "done"
-		if isIdle && statusState != "blocked" {
+		if isIdle && (statusState != "blocked" || nonModalBlocked) {
 			idlePolls++
 			if idleSince.IsZero() {
 				idleSince = time.Now()
 			}
 			// Require two consecutive idle observations after a reply (to avoid
-			// flickering between tool calls), or a 1.5s grace period after busy
+			// flickering between tool calls), or an idle grace period after busy
 			// so transcript.jsonl finishes flushing.
-			if (sawReply && idlePolls >= 2) || (sawBusy && time.Since(started) > time.Second && time.Since(idleSince) >= 1500*time.Millisecond) {
+			if (sawReply && idlePolls >= 2) || (sawBusy && time.Since(started) > turnMinWait && time.Since(idleSince) >= idleGraceWait) {
 				flushTranscript()
 				return nil
 			}
@@ -1357,7 +1360,7 @@ func (p *Plugin) handleSteer(ctx context.Context, params json.RawMessage) error 
 	if st == nil || st.termAddr == "" {
 		return &rpc.KindError{Kind: "steer_refused", Message: "session terminal is not running"}
 	}
-	return p.backend.Send(ctx, st.termAddr, in.Prompt.Text)
+	return p.sendText(ctx, "", st.termAddr, in.Prompt.Text)
 }
 
 func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) error {
@@ -1405,7 +1408,7 @@ func (p *Plugin) handleCompact(ctx context.Context, params json.RawMessage) erro
 	if s := strings.TrimSpace(in.Instructions); s != "" {
 		cmd += " " + s
 	}
-	return p.backend.Send(ctx, st.termAddr, cmd)
+	return p.sendText(ctx, "", st.termAddr, cmd)
 }
 
 func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage) error {
@@ -1460,10 +1463,143 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 }
 
 var (
-	permPollStep   = 50 * time.Millisecond
-	permSettleWait = 80 * time.Millisecond
-	permChangeWait = time.Second
+	readyPollStep   = 200 * time.Millisecond
+	turnPollStep    = 250 * time.Millisecond
+	dialogClearWait = 2 * time.Second
+	turnMinWait     = time.Second
+	idleGraceWait   = 1500 * time.Millisecond
+	permPollStep    = 50 * time.Millisecond
+	permSettleWait  = 80 * time.Millisecond
+	permChangeWait  = time.Second
 )
+
+// isNonModalBlockedStatus reports whether an OSC 7501 blocked status is known
+// to be advisory/non-modal in AGY CLI (such as "Approve plan" after creating a
+// feedback-requesting plan artifact, where AGY returns to the idle ">" prompt
+// with no modal dialog on screen).
+func isNonModalBlockedStatus(st *herdr.Status) bool {
+	if st == nil || st.State != "blocked" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(st.Msg), "Approve plan")
+}
+
+// screenReadyForInput reports whether the visible AGY screen is at its normal
+// idle input prompt with an explicit idle footer and no active dialog or turn.
+func screenReadyForInput(ss ScreenState) bool {
+	return ss.Dialog == nil && !ss.Busy && ss.InputBox && ss.Idle && ss.IdleFooter
+}
+
+func isBlockedRPCError(err error) bool {
+	var rpcErr *herdr.RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Kind == "blocked"
+}
+
+// sendText submits text to the AGY terminal. When the backend rejects with
+// OSC 7501 state=blocked, it checks the live screen before deciding:
+//   - a trust prompt or interactive dialog is bridged (when out != ""), waits
+//     for resolution, and immediately bridges any newly observed dialog before
+//     ever retrying Send;
+//   - only known non-modal blocked statuses (e.g. AGY's "Approve plan" notice)
+//     while the TUI is explicitly idle at its input box fall back to SendForce;
+//   - any unknown blocked status or non-idle screen fails closed and preserves
+//     the blocked error so prompt text can never bypass a permission dialog.
+func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error {
+	var pendingDlg *ApprovalDialog
+	var lastErr error
+	for {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if pendingDlg != nil {
+			dlg := pendingDlg
+			pendingDlg = nil
+			if err := p.answerDialog(ctx, out, termAddr, dlg, lastErr); err != nil {
+				return err
+			}
+			nextDlg, ok := p.waitDialogResolved(ctx, termAddr, dlg.Signature())
+			if !ok {
+				return lastErr
+			}
+			pendingDlg = nextDlg
+			continue
+		}
+		err := p.backend.Send(ctx, termAddr, text)
+		if err == nil || !isBlockedRPCError(err) {
+			return err
+		}
+		lastErr = err
+		termInfo, gerr := p.backend.Get(ctx, termAddr)
+		screen, rerr := p.backend.Read(ctx, termAddr, 0)
+		if rerr != nil {
+			return err
+		}
+		ss := AnalyzeScreen(screen)
+		if ss.Dialog != nil {
+			pendingDlg = ss.Dialog
+			continue
+		}
+		if gerr != nil || !isNonModalBlockedStatus(termInfo.Status) || !screenReadyForInput(ss) {
+			return err
+		}
+		// herdr-core's terminal.send `if` precondition only accepts idle/working
+		// (not blocked/msg), so re-verify status right before SendForce.
+		if latest, lerr := p.backend.Get(ctx, termAddr); lerr != nil || !isNonModalBlockedStatus(latest.Status) {
+			return err
+		}
+		return p.backend.SendForce(ctx, termAddr, text)
+	}
+}
+
+func (p *Plugin) answerDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog, blockedErr error) error {
+	if dlg.IsTrustPrompt {
+		return p.backend.Keys(ctx, termAddr, "enter")
+	}
+	if out != "" {
+		return p.askDialog(ctx, out, termAddr, dlg)
+	}
+	return blockedErr
+}
+
+// waitDialogResolved polls up to dialogClearWait until either a new/different
+// dialog appears on screen (returned so the caller bridges it without calling
+// Send first), or the current dialog disappears and the backend's OSC 7501
+// status is no longer modal-blocked.
+func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) (*ApprovalDialog, bool) {
+	deadline := time.NewTimer(dialogClearWait)
+	defer deadline.Stop()
+	tick := time.NewTicker(readyPollStep)
+	defer tick.Stop()
+	sawCleared := false
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-deadline.C:
+			return nil, false
+		case <-tick.C:
+		}
+		screen, err := p.backend.Read(ctx, termAddr, 0)
+		if err != nil {
+			continue
+		}
+		ss := AnalyzeScreen(screen)
+		if ss.Dialog != nil {
+			if sawCleared || ss.Dialog.Signature() != sig {
+				return ss.Dialog, true
+			}
+			continue
+		}
+		sawCleared = true
+		termInfo, gerr := p.backend.Get(ctx, termAddr)
+		if gerr != nil {
+			continue
+		}
+		if termInfo.Status == nil || termInfo.Status.State != "blocked" || isNonModalBlockedStatus(termInfo.Status) {
+			return nil, true
+		}
+	}
+}
 
 func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm string) error {
 	switch perm {
