@@ -35,11 +35,12 @@ var (
 
 // ScreenState is the interpreted state of an AGY TUI visible screen.
 type ScreenState struct {
-	Idle     bool
-	Busy     bool
-	InputBox bool
-	Panel    string
-	Dialog   *ApprovalDialog
+	Idle       bool
+	IdleFooter bool
+	Busy       bool
+	InputBox   bool
+	Panel      string
+	Dialog     *ApprovalDialog
 }
 
 // ApprovalDialog is an interactive permission, approval, or ask_question dialog
@@ -159,7 +160,7 @@ func AnalyzeScreen(raw string) ScreenState {
 			return ScreenState{Busy: true, InputBox: hasBox, Panel: panel}
 		}
 		if reIdleFooter.MatchString(t) {
-			return ScreenState{Idle: true, InputBox: hasBox, Panel: panel}
+			return ScreenState{Idle: true, IdleFooter: true, InputBox: hasBox, Panel: panel}
 		}
 	}
 
