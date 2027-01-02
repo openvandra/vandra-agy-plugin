@@ -659,7 +659,6 @@ func (p *Plugin) handleTurn(ctx context.Context, params json.RawMessage) error {
 	defer readyTick.Stop()
 	trustSent := false
 	readyDialogSig := ""
-	blockedIdlePolls := 0
 readyLoop:
 	for {
 		termInfo, gerr := p.backend.Get(ctx, st.termAddr)
@@ -670,7 +669,6 @@ readyLoop:
 		if screen, err := p.backend.Read(ctx, st.termAddr, 0); err == nil {
 			ss := AnalyzeScreen(screen)
 			if ss.Dialog != nil {
-				blockedIdlePolls = 0
 				if ss.Dialog.IsTrustPrompt && !trustSent {
 					trustSent = true
 					_ = p.backend.Keys(ctx, st.termAddr, "enter")
@@ -685,16 +683,8 @@ readyLoop:
 				}
 			} else if !blocked && (ss.InputBox || ss.Idle) && ParseCurrentMode(screen) != "" {
 				break readyLoop
-			} else if blocked && screenReadyForInput(ss) {
-				if isNonModalBlockedStatus(termInfo.Status) {
-					break readyLoop
-				}
-				blockedIdlePolls++
-				if blockedIdlePolls >= 3 {
-					break readyLoop
-				}
-			} else {
-				blockedIdlePolls = 0
+			} else if gerr == nil && isNonModalBlockedStatus(termInfo.Status) && screenReadyForInput(ss) {
+				break readyLoop
 			}
 		}
 		select {
@@ -912,27 +902,17 @@ readyLoop:
 			}
 			continue
 		}
-		softBlocked := statusState == "blocked" && screenReadyForInput(ss)
+		nonModalBlocked := isNonModalBlockedStatus(termInfo.Status) && screenReadyForInput(ss)
 		isIdle := ss.Idle || statusState == "idle" || statusState == "done"
-		if isIdle && (statusState != "blocked" || softBlocked) {
+		if isIdle && (statusState != "blocked" || nonModalBlocked) {
 			idlePolls++
 			if idleSince.IsZero() {
 				idleSince = time.Now()
 			}
 			// Require two consecutive idle observations after a reply (to avoid
 			// flickering between tool calls), or an idle grace period after busy
-			// so transcript.jsonl finishes flushing. For an unrecognized blocked
-			// status with an idle input box, always wait the full idle grace
-			// window so a real modal dialog that is still rendering is never
-			// mistaken for turn completion.
-			unknownBlocked := softBlocked && !isNonModalBlockedStatus(termInfo.Status)
-			settled := false
-			if unknownBlocked {
-				settled = (sawReply || sawBusy) && time.Since(started) > turnMinWait && time.Since(idleSince) >= idleGraceWait
-			} else {
-				settled = (sawReply && idlePolls >= 2) || (sawBusy && time.Since(started) > turnMinWait && time.Since(idleSince) >= idleGraceWait)
-			}
-			if settled {
+			// so transcript.jsonl finishes flushing.
+			if (sawReply && idlePolls >= 2) || (sawBusy && time.Since(started) > turnMinWait && time.Since(idleSince) >= idleGraceWait) {
 				flushTranscript()
 				return nil
 			}
@@ -1483,15 +1463,14 @@ func (p *Plugin) handleSetPermission(ctx context.Context, params json.RawMessage
 }
 
 var (
-	readyPollStep      = 200 * time.Millisecond
-	turnPollStep       = 250 * time.Millisecond
-	blockedConfirmWait = 250 * time.Millisecond
-	dialogClearWait    = 2 * time.Second
-	turnMinWait        = time.Second
-	idleGraceWait      = 1500 * time.Millisecond
-	permPollStep       = 50 * time.Millisecond
-	permSettleWait     = 80 * time.Millisecond
-	permChangeWait     = time.Second
+	readyPollStep   = 200 * time.Millisecond
+	turnPollStep    = 250 * time.Millisecond
+	dialogClearWait = 2 * time.Second
+	turnMinWait     = time.Second
+	idleGraceWait   = 1500 * time.Millisecond
+	permPollStep    = 50 * time.Millisecond
+	permSettleWait  = 80 * time.Millisecond
+	permChangeWait  = time.Second
 )
 
 // isNonModalBlockedStatus reports whether an OSC 7501 blocked status is known
@@ -1518,20 +1497,20 @@ func isBlockedRPCError(err error) bool {
 
 // sendText submits text to the AGY terminal. When the backend rejects with
 // OSC 7501 state=blocked, it checks the live screen before deciding:
-//   - a trust prompt or interactive dialog is bridged (when out != "") and retried;
-//   - a non-modal / stale blocked status while the TUI is sitting idle at its
-//     normal input box uses SendForce;
-//   - any other screen state preserves the blocked error so we never type over
-//     an unrecognized modal dialog.
+//   - a trust prompt or interactive dialog is bridged (when out != ""), waits
+//     for that dialog to clear, and retries;
+//   - only known non-modal blocked statuses (e.g. AGY's "Approve plan" notice)
+//     while the TUI is explicitly idle at its input box fall back to SendForce;
+//   - any unknown blocked status or non-idle screen fails closed and preserves
+//     the blocked error so prompt text can never bypass a permission dialog.
 func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error {
 	const maxAttempts = 4
-	lastDialogSig := ""
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err := p.backend.Send(ctx, termAddr, text)
 		if err == nil || !isBlockedRPCError(err) {
 			return err
 		}
-		termInfo, _ := p.backend.Get(ctx, termAddr)
+		termInfo, gerr := p.backend.Get(ctx, termAddr)
 		screen, rerr := p.backend.Read(ctx, termAddr, 0)
 		if rerr != nil {
 			return err
@@ -1539,12 +1518,6 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 		ss := AnalyzeScreen(screen)
 		if ss.Dialog != nil {
 			sig := ss.Dialog.Signature()
-			if sig == lastDialogSig {
-				if !p.waitDialogChange(ctx, termAddr, sig) {
-					return err
-				}
-				continue
-			}
 			if ss.Dialog.IsTrustPrompt {
 				if kerr := p.backend.Keys(ctx, termAddr, "enter"); kerr != nil {
 					return kerr
@@ -1556,32 +1529,13 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 			} else {
 				return err
 			}
-			lastDialogSig = sig
-			_ = p.waitDialogChange(ctx, termAddr, sig)
+			if !p.waitDialogChange(ctx, termAddr, sig) {
+				return err
+			}
 			continue
 		}
-		if !screenReadyForInput(ss) {
+		if gerr != nil || !isNonModalBlockedStatus(termInfo.Status) || !screenReadyForInput(ss) {
 			return err
-		}
-		if !isNonModalBlockedStatus(termInfo.Status) {
-			// Guard against OSC 7501 arriving slightly before a real modal
-			// dialog renders on screen.
-			select {
-			case <-time.After(blockedConfirmWait):
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
-			screen, rerr = p.backend.Read(ctx, termAddr, 0)
-			if rerr != nil {
-				return err
-			}
-			ss = AnalyzeScreen(screen)
-			if ss.Dialog != nil {
-				continue
-			}
-			if !screenReadyForInput(ss) {
-				return err
-			}
 		}
 		return p.backend.SendForce(ctx, termAddr, text)
 	}

@@ -111,20 +111,17 @@ func withFastTurnTimings(t *testing.T) {
 	t.Helper()
 	oldReady := readyPollStep
 	oldTurn := turnPollStep
-	oldConfirm := blockedConfirmWait
 	oldClear := dialogClearWait
 	oldMin := turnMinWait
 	oldGrace := idleGraceWait
 	readyPollStep = 10 * time.Millisecond
 	turnPollStep = 10 * time.Millisecond
-	blockedConfirmWait = 15 * time.Millisecond
 	dialogClearWait = 120 * time.Millisecond
 	turnMinWait = 20 * time.Millisecond
 	idleGraceWait = 30 * time.Millisecond
 	t.Cleanup(func() {
 		readyPollStep = oldReady
 		turnPollStep = oldTurn
-		blockedConfirmWait = oldConfirm
 		dialogClearWait = oldClear
 		turnMinWait = oldMin
 		idleGraceWait = oldGrace
@@ -316,19 +313,63 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 		}
 	})
 
-	t.Run("dialog rendering after confirm wait is bridged instead of force-sent", func(t *testing.T) {
+	t.Run("unknown blocked status fails closed even when idle footer is visible", func(t *testing.T) {
 		backend := &fakeBlockedBackend{
 			term: herdr.Terminal{
 				Address: "t1",
 				State:   "live",
 				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve bash?"},
 			},
-			// First read looks idle (render lag), confirm read shows the real dialog.
-			screens: []string{approvePlanIdleScreen, approvalScreen, approvalScreen},
+			screens: []string{approvePlanIdleScreen},
+		}
+		p := NewWithBackend(backend, "")
+		err := p.sendText(t.Context(), "1", "t1", "hello")
+		if !isBlockedRPCError(err) {
+			t.Fatalf("err = %v, want blocked RPCError", err)
+		}
+		if len(backend.forceSends) != 0 {
+			t.Fatalf("SendForce must never bypass unknown blocked statuses: %v", backend.forceSends)
+		}
+	})
+
+	t.Run("Approve plan without out channel still falls back to SendForce when idle", func(t *testing.T) {
+		backend := &fakeBlockedBackend{
+			term: herdr.Terminal{
+				Address: "t1",
+				State:   "live",
+				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve plan"},
+			},
+			screens: []string{approvePlanIdleScreen},
+		}
+		p := NewWithBackend(backend, "")
+		if err := p.sendText(t.Context(), "", "t1", "/compact"); err != nil {
+			t.Fatalf("sendText = %v", err)
+		}
+		if len(backend.forceSends) != 1 || backend.forceSends[0] != "/compact" {
+			t.Fatalf("forceSends = %v, want [/compact]", backend.forceSends)
+		}
+	})
+
+	t.Run("consecutive identical dialogs after clearing are each prompted", func(t *testing.T) {
+		dialogNum := 0
+		backend := &fakeBlockedBackend{
+			term: herdr.Terminal{
+				Address: "t1",
+				State:   "live",
+				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve bash?"},
+			},
+			screens: []string{approvalScreen},
 			onKeys: func(b *fakeBlockedBackend, _ []string) {
-				b.term.Status = &herdr.Status{State: "idle"}
-				b.screens = []string{approvePlanIdleScreen}
-				b.screenIdx = 0
+				dialogNum++
+				if dialogNum == 1 {
+					// First dialog clears, then an identical second dialog appears.
+					b.screens = []string{approvePlanIdleScreen, approvalScreen}
+					b.screenIdx = 0
+				} else {
+					b.term.Status = &herdr.Status{State: "idle"}
+					b.screens = []string{approvePlanIdleScreen}
+					b.screenIdx = 0
+				}
 			},
 		}
 
@@ -355,35 +396,59 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 			_ = p2nR.Close()
 		})
 
-		if err := p.sendText(t.Context(), "1", "t1", "after approval"); err != nil {
+		if err := p.sendText(t.Context(), "1", "t1", "after two dialogs"); err != nil {
 			t.Fatalf("sendText = %v", err)
+		}
+		if asked != 2 {
+			t.Fatalf("asked = %d, want 2", asked)
+		}
+		if len(backend.sends) != 1 || backend.sends[0] != "after two dialogs" {
+			t.Fatalf("sends = %v, want [after two dialogs]", backend.sends)
+		}
+	})
+
+	t.Run("stuck dialog fails closed without prompting twice", func(t *testing.T) {
+		backend := &fakeBlockedBackend{
+			term: herdr.Terminal{
+				Address: "t1",
+				State:   "live",
+				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve bash?"},
+			},
+			screens: []string{approvalScreen},
+		}
+
+		n2pR, n2pW := io.Pipe()
+		p2nR, p2nW := io.Pipe()
+		p := NewWithBackend(backend, "")
+		srv := rpc.NewConn(n2pR, p2nW, p.Handle)
+		p.AttachConn(srv)
+		go func() { _ = srv.Run() }()
+
+		asked := 0
+		node := rpc.NewConn(p2nR, n2pW, func(_ context.Context, _ int64, method string, _ json.RawMessage) (any, error) {
+			if method == "output/ask" {
+				asked++
+				return map[string]any{"option": "1"}, nil
+			}
+			return rpc.Empty{}, nil
+		})
+		go func() { _ = node.Run() }()
+		t.Cleanup(func() {
+			_ = n2pW.Close()
+			_ = p2nW.Close()
+			_ = n2pR.Close()
+			_ = p2nR.Close()
+		})
+
+		err := p.sendText(t.Context(), "1", "t1", "never force")
+		if !isBlockedRPCError(err) {
+			t.Fatalf("err = %v, want blocked RPCError", err)
 		}
 		if asked != 1 {
 			t.Fatalf("asked = %d, want 1", asked)
 		}
 		if len(backend.forceSends) != 0 {
 			t.Fatalf("unexpected forceSends = %v", backend.forceSends)
-		}
-		if len(backend.sends) != 1 || backend.sends[0] != "after approval" {
-			t.Fatalf("sends = %v, want [after approval]", backend.sends)
-		}
-	})
-
-	t.Run("stale unknown blocked with stable idle input box falls back to SendForce", func(t *testing.T) {
-		backend := &fakeBlockedBackend{
-			term: herdr.Terminal{
-				Address: "t1",
-				State:   "live",
-				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Stale notice"},
-			},
-			screens: []string{approvePlanIdleScreen},
-		}
-		p := NewWithBackend(backend, "")
-		if err := p.sendText(t.Context(), "", "t1", "/compact"); err != nil {
-			t.Fatalf("sendText = %v", err)
-		}
-		if len(backend.forceSends) != 1 || backend.forceSends[0] != "/compact" {
-			t.Fatalf("forceSends = %v, want [/compact]", backend.forceSends)
 		}
 	})
 
