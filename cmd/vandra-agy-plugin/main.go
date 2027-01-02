@@ -1,11 +1,10 @@
 // Command vandra-agy-plugin is a Vandra agent/3 plugin for Antigravity CLI
-// (agy) backed by herdr-core (default) or Superlogical Rex (--backend=rex),
-// providing live terminal passthrough (terminal_stream), transcript
-// projection, multi-account isolation, and Vandra MCP tool callbacks.
+// (agy) backed by herdr-core, providing live terminal passthrough
+// (terminal_stream), transcript projection, multi-account isolation, and
+// Vandra MCP tool callbacks.
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -16,19 +15,10 @@ import (
 	"github.com/openvandra/vandra-agy-plugin/internal/agy"
 	"github.com/openvandra/vandra-agy-plugin/internal/herdr"
 	"github.com/openvandra/vandra-agy-plugin/internal/mcpshim"
-	"github.com/openvandra/vandra-agy-plugin/internal/rex"
 	"github.com/openvandra/vandra-agy-plugin/internal/rpc"
 )
 
 const version = "0.1.1"
-
-type rexBackend struct {
-	*rex.Client
-}
-
-func (r rexBackend) Attach(ctx context.Context, terminal string, opts herdr.AttachOptions) (agy.TerminalAttachStream, error) {
-	return r.Client.Attach(ctx, terminal, opts)
-}
 
 func main() {
 	log.SetFlags(0)
@@ -49,12 +39,7 @@ func main() {
 	if defaultBackend == "" {
 		defaultBackend = "herdr"
 	}
-	var (
-		backendName = flag.String("backend", defaultBackend, "terminal backend: herdr or rex (env: VANDRA_AGY_BACKEND)")
-		rexBin      = flag.String("rex-bin", "", "path to rex CLI binary (env: REX_BIN)")
-		rexServer   = flag.String("rex-server", "", "local Rex server address (env: REX_SERVER)")
-		rexSession  = flag.String("rex-session", "", "optional shared Rex session label/ID (env: REX_VANDRA_SESSION)")
-	)
+	backendName := flag.String("backend", defaultBackend, "terminal backend: herdr (env: VANDRA_AGY_BACKEND)")
 	flag.Parse()
 
 	self, _ := os.Executable()
@@ -62,20 +47,12 @@ func main() {
 		self = resolved
 	}
 
-	var plugin *agy.Plugin
 	switch strings.ToLower(strings.TrimSpace(*backendName)) {
 	case "", "herdr", "herdr-core":
-		plugin = agy.New(herdr.NewClient("", ""), self)
-	case "rex":
-		rc := rex.NewClient(rex.Options{
-			Binary:  *rexBin,
-			Server:  *rexServer,
-			Session: *rexSession,
-		})
-		plugin = agy.NewWithBackend(rexBackend{Client: rc}, self)
 	default:
-		log.Fatalf("unknown --backend %q (expected herdr or rex)", *backendName)
+		log.Fatalf("unknown --backend %q (expected herdr)", *backendName)
 	}
+	plugin := agy.New(herdr.NewClient("", ""), self)
 	defer plugin.Close()
 	conn := rpc.NewConn(os.Stdin, os.Stdout, plugin.Handle)
 	plugin.AttachConn(conn)
