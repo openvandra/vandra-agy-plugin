@@ -1486,6 +1486,7 @@ var (
 	readyPollStep      = 200 * time.Millisecond
 	turnPollStep       = 250 * time.Millisecond
 	blockedConfirmWait = 250 * time.Millisecond
+	dialogClearWait    = 2 * time.Second
 	turnMinWait        = time.Second
 	idleGraceWait      = 1500 * time.Millisecond
 	permPollStep       = 50 * time.Millisecond
@@ -1524,6 +1525,7 @@ func isBlockedRPCError(err error) bool {
 //     an unrecognized modal dialog.
 func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error {
 	const maxAttempts = 4
+	lastDialogSig := ""
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		err := p.backend.Send(ctx, termAddr, text)
 		if err == nil || !isBlockedRPCError(err) {
@@ -1536,6 +1538,13 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 		}
 		ss := AnalyzeScreen(screen)
 		if ss.Dialog != nil {
+			sig := ss.Dialog.Signature()
+			if sig == lastDialogSig {
+				if !p.waitDialogChange(ctx, termAddr, sig) {
+					return err
+				}
+				continue
+			}
 			if ss.Dialog.IsTrustPrompt {
 				if kerr := p.backend.Keys(ctx, termAddr, "enter"); kerr != nil {
 					return kerr
@@ -1547,11 +1556,8 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 			} else {
 				return err
 			}
-			select {
-			case <-time.After(readyPollStep):
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			}
+			lastDialogSig = sig
+			_ = p.waitDialogChange(ctx, termAddr, sig)
 			continue
 		}
 		if !screenReadyForInput(ss) {
@@ -1580,6 +1586,32 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 		return p.backend.SendForce(ctx, termAddr, text)
 	}
 	return p.backend.Send(ctx, termAddr, text)
+}
+
+// waitDialogChange polls until the dialog with signature sig disappears or
+// changes on screen, up to dialogClearWait.
+func (p *Plugin) waitDialogChange(ctx context.Context, termAddr, sig string) bool {
+	deadline := time.NewTimer(dialogClearWait)
+	defer deadline.Stop()
+	tick := time.NewTicker(readyPollStep)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-tick.C:
+		}
+		screen, err := p.backend.Read(ctx, termAddr, 0)
+		if err != nil {
+			continue
+		}
+		ss := AnalyzeScreen(screen)
+		if ss.Dialog == nil || ss.Dialog.Signature() != sig {
+			return true
+		}
+	}
 }
 
 func (p *Plugin) applyLivePermission(ctx context.Context, st *sessionState, perm string) error {

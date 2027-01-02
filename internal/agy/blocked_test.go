@@ -112,17 +112,20 @@ func withFastTurnTimings(t *testing.T) {
 	oldReady := readyPollStep
 	oldTurn := turnPollStep
 	oldConfirm := blockedConfirmWait
+	oldClear := dialogClearWait
 	oldMin := turnMinWait
 	oldGrace := idleGraceWait
 	readyPollStep = 10 * time.Millisecond
 	turnPollStep = 10 * time.Millisecond
 	blockedConfirmWait = 15 * time.Millisecond
+	dialogClearWait = 120 * time.Millisecond
 	turnMinWait = 20 * time.Millisecond
 	idleGraceWait = 30 * time.Millisecond
 	t.Cleanup(func() {
 		readyPollStep = oldReady
 		turnPollStep = oldTurn
 		blockedConfirmWait = oldConfirm
+		dialogClearWait = oldClear
 		turnMinWait = oldMin
 		idleGraceWait = oldGrace
 	})
@@ -381,6 +384,64 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 		}
 		if len(backend.forceSends) != 1 || backend.forceSends[0] != "/compact" {
 			t.Fatalf("forceSends = %v, want [/compact]", backend.forceSends)
+		}
+	})
+
+	t.Run("slow-clearing dialog is not prompted twice", func(t *testing.T) {
+		backend := &fakeBlockedBackend{
+			term: herdr.Terminal{
+				Address: "t1",
+				State:   "live",
+				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve bash?"},
+			},
+			// Remain on approvalScreen for 2 polls after Keys before clearing.
+			screens: []string{approvalScreen},
+			onKeys: func(b *fakeBlockedBackend, _ []string) {
+				b.screens = []string{approvalScreen, approvalScreen, approvePlanIdleScreen}
+				b.screenIdx = 0
+				go func() {
+					time.Sleep(25 * time.Millisecond)
+					b.mu.Lock()
+					b.term.Status = &herdr.Status{State: "idle"}
+					b.mu.Unlock()
+				}()
+			},
+		}
+
+		n2pR, n2pW := io.Pipe()
+		p2nR, p2nW := io.Pipe()
+		p := NewWithBackend(backend, "")
+		srv := rpc.NewConn(n2pR, p2nW, p.Handle)
+		p.AttachConn(srv)
+		go func() { _ = srv.Run() }()
+
+		asked := 0
+		node := rpc.NewConn(p2nR, n2pW, func(_ context.Context, _ int64, method string, _ json.RawMessage) (any, error) {
+			if method == "output/ask" {
+				asked++
+				return map[string]any{"option": "1"}, nil
+			}
+			return rpc.Empty{}, nil
+		})
+		go func() { _ = node.Run() }()
+		t.Cleanup(func() {
+			_ = n2pW.Close()
+			_ = p2nW.Close()
+			_ = n2pR.Close()
+			_ = p2nR.Close()
+		})
+
+		if err := p.sendText(t.Context(), "1", "t1", "after slow clear"); err != nil {
+			t.Fatalf("sendText = %v", err)
+		}
+		if asked != 1 {
+			t.Fatalf("asked = %d, want 1 (same dialog must not be prompted twice)", asked)
+		}
+		if len(backend.forceSends) != 0 {
+			t.Fatalf("unexpected forceSends = %v", backend.forceSends)
+		}
+		if len(backend.sends) != 1 || backend.sends[0] != "after slow clear" {
+			t.Fatalf("sends = %v, want [after slow clear]", backend.sends)
 		}
 	})
 
