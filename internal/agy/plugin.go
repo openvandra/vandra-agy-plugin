@@ -60,8 +60,7 @@ type sessionState struct {
 	permMu         sync.Mutex
 }
 
-// Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by a
-// TerminalBackend (herdr-core by default, or Superlogical Rex).
+// Plugin serves Vandra agent/3 for Antigravity CLI (agy) backed by herdr-core.
 type Plugin struct {
 	conn       *rpc.Conn
 	backend    TerminalBackend

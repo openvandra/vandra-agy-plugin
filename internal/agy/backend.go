@@ -7,7 +7,7 @@ import (
 )
 
 // TerminalAttachStream abstracts a live interactive terminal attachment
-// (implemented by *herdr.AttachStream and *rex.AttachStream).
+// (implemented by *herdr.AttachStream).
 type TerminalAttachStream interface {
 	Terminal() herdr.Terminal
 	ReadLoop(ctx context.Context, onEvent func(herdr.StreamEvent) error) error
@@ -19,7 +19,7 @@ type TerminalAttachStream interface {
 }
 
 // TerminalBackend abstracts the terminal multiplexer hosting agy sessions
-// (herdr-core by default, or Superlogical Rex via --backend=rex).
+// (backed by herdr-core).
 type TerminalBackend interface {
 	Run(ctx context.Context, opts herdr.RunOptions) (herdr.Terminal, error)
 	List(ctx context.Context, all bool, labels map[string]string) ([]herdr.Terminal, error)
