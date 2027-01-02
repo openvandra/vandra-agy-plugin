@@ -417,6 +417,65 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 		}
 	})
 
+	t.Run("next dialog rendered before OSC blocked status is bridged without calling Send", func(t *testing.T) {
+		secondDialog := strings.Replace(approvalScreen, "Allow execution", "Allow second command", 1)
+		step := 0
+		backend := &fakeBlockedBackend{
+			term: herdr.Terminal{
+				Address: "t1",
+				State:   "live",
+				Status:  &herdr.Status{State: "blocked", Kind: "permission", Msg: "Approve bash?"},
+			},
+			screens: []string{approvalScreen},
+			onKeys: func(b *fakeBlockedBackend, _ []string) {
+				step++
+				if step == 1 {
+					// Next dialog appears on screen while OSC status is momentarily idle.
+					b.term.Status = &herdr.Status{State: "idle"}
+					b.screens = []string{secondDialog}
+					b.screenIdx = 0
+				} else {
+					b.term.Status = &herdr.Status{State: "idle"}
+					b.screens = []string{approvePlanIdleScreen}
+					b.screenIdx = 0
+				}
+			},
+		}
+
+		n2pR, n2pW := io.Pipe()
+		p2nR, p2nW := io.Pipe()
+		p := NewWithBackend(backend, "")
+		srv := rpc.NewConn(n2pR, p2nW, p.Handle)
+		p.AttachConn(srv)
+		go func() { _ = srv.Run() }()
+
+		asked := 0
+		node := rpc.NewConn(p2nR, n2pW, func(_ context.Context, _ int64, method string, _ json.RawMessage) (any, error) {
+			if method == "output/ask" {
+				asked++
+				return map[string]any{"option": "1"}, nil
+			}
+			return rpc.Empty{}, nil
+		})
+		go func() { _ = node.Run() }()
+		t.Cleanup(func() {
+			_ = n2pW.Close()
+			_ = p2nW.Close()
+			_ = n2pR.Close()
+			_ = p2nR.Close()
+		})
+
+		if err := p.sendText(t.Context(), "1", "t1", "final prompt"); err != nil {
+			t.Fatalf("sendText = %v", err)
+		}
+		if asked != 2 {
+			t.Fatalf("asked = %d, want 2 (second dialog must be bridged before Send)", asked)
+		}
+		if len(backend.sends) != 1 || backend.sends[0] != "final prompt" {
+			t.Fatalf("sends = %v, want [final prompt]", backend.sends)
+		}
+	})
+
 	t.Run("stuck dialog fails closed without prompting twice", func(t *testing.T) {
 		backend := &fakeBlockedBackend{
 			term: herdr.Terminal{

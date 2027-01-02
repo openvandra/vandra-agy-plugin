@@ -1498,20 +1498,37 @@ func isBlockedRPCError(err error) bool {
 // sendText submits text to the AGY terminal. When the backend rejects with
 // OSC 7501 state=blocked, it checks the live screen before deciding:
 //   - a trust prompt or interactive dialog is bridged (when out != ""), waits
-//     for that dialog to clear, and retries;
+//     for resolution, and immediately bridges any newly observed dialog before
+//     ever retrying Send;
 //   - only known non-modal blocked statuses (e.g. AGY's "Approve plan" notice)
 //     while the TUI is explicitly idle at its input box fall back to SendForce;
 //   - any unknown blocked status or non-idle screen fails closed and preserves
 //     the blocked error so prompt text can never bypass a permission dialog.
 func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error {
+	var pendingDlg *ApprovalDialog
+	var lastErr error
 	for {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		if pendingDlg != nil {
+			dlg := pendingDlg
+			pendingDlg = nil
+			if err := p.answerDialog(ctx, out, termAddr, dlg, lastErr); err != nil {
+				return err
+			}
+			nextDlg, ok := p.waitDialogResolved(ctx, termAddr, dlg.Signature())
+			if !ok {
+				return lastErr
+			}
+			pendingDlg = nextDlg
+			continue
 		}
 		err := p.backend.Send(ctx, termAddr, text)
 		if err == nil || !isBlockedRPCError(err) {
 			return err
 		}
+		lastErr = err
 		termInfo, gerr := p.backend.Get(ctx, termAddr)
 		screen, rerr := p.backend.Read(ctx, termAddr, 0)
 		if rerr != nil {
@@ -1519,34 +1536,36 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 		}
 		ss := AnalyzeScreen(screen)
 		if ss.Dialog != nil {
-			sig := ss.Dialog.Signature()
-			if ss.Dialog.IsTrustPrompt {
-				if kerr := p.backend.Keys(ctx, termAddr, "enter"); kerr != nil {
-					return kerr
-				}
-			} else if out != "" {
-				if derr := p.askDialog(ctx, out, termAddr, ss.Dialog); derr != nil {
-					return derr
-				}
-			} else {
-				return err
-			}
-			if !p.waitDialogResolved(ctx, termAddr, sig) {
-				return err
-			}
+			pendingDlg = ss.Dialog
 			continue
 		}
 		if gerr != nil || !isNonModalBlockedStatus(termInfo.Status) || !screenReadyForInput(ss) {
+			return err
+		}
+		// herdr-core's terminal.send `if` precondition only accepts idle/working
+		// (not blocked/msg), so re-verify status right before SendForce.
+		if latest, lerr := p.backend.Get(ctx, termAddr); lerr != nil || !isNonModalBlockedStatus(latest.Status) {
 			return err
 		}
 		return p.backend.SendForce(ctx, termAddr, text)
 	}
 }
 
-// waitDialogResolved polls up to dialogClearWait until either a different
-// dialog appears on screen, or the current dialog disappears and the backend's
-// OSC 7501 status is no longer modal-blocked.
-func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) bool {
+func (p *Plugin) answerDialog(ctx context.Context, out, termAddr string, dlg *ApprovalDialog, blockedErr error) error {
+	if dlg.IsTrustPrompt {
+		return p.backend.Keys(ctx, termAddr, "enter")
+	}
+	if out != "" {
+		return p.askDialog(ctx, out, termAddr, dlg)
+	}
+	return blockedErr
+}
+
+// waitDialogResolved polls up to dialogClearWait until either a new/different
+// dialog appears on screen (returned so the caller bridges it without calling
+// Send first), or the current dialog disappears and the backend's OSC 7501
+// status is no longer modal-blocked.
+func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) (*ApprovalDialog, bool) {
 	deadline := time.NewTimer(dialogClearWait)
 	defer deadline.Stop()
 	tick := time.NewTicker(readyPollStep)
@@ -1555,9 +1574,9 @@ func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) b
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return nil, false
 		case <-deadline.C:
-			return false
+			return nil, false
 		case <-tick.C:
 		}
 		screen, err := p.backend.Read(ctx, termAddr, 0)
@@ -1567,7 +1586,7 @@ func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) b
 		ss := AnalyzeScreen(screen)
 		if ss.Dialog != nil {
 			if sawCleared || ss.Dialog.Signature() != sig {
-				return true
+				return ss.Dialog, true
 			}
 			continue
 		}
@@ -1577,7 +1596,7 @@ func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) b
 			continue
 		}
 		if termInfo.Status == nil || termInfo.Status.State != "blocked" || isNonModalBlockedStatus(termInfo.Status) {
-			return true
+			return nil, true
 		}
 	}
 }
