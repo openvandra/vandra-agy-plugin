@@ -1504,8 +1504,10 @@ func isBlockedRPCError(err error) bool {
 //   - any unknown blocked status or non-idle screen fails closed and preserves
 //     the blocked error so prompt text can never bypass a permission dialog.
 func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error {
-	const maxAttempts = 4
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		err := p.backend.Send(ctx, termAddr, text)
 		if err == nil || !isBlockedRPCError(err) {
 			return err
@@ -1529,7 +1531,7 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 			} else {
 				return err
 			}
-			if !p.waitDialogChange(ctx, termAddr, sig) {
+			if !p.waitDialogResolved(ctx, termAddr, sig) {
 				return err
 			}
 			continue
@@ -1539,16 +1541,17 @@ func (p *Plugin) sendText(ctx context.Context, out, termAddr, text string) error
 		}
 		return p.backend.SendForce(ctx, termAddr, text)
 	}
-	return p.backend.Send(ctx, termAddr, text)
 }
 
-// waitDialogChange polls until the dialog with signature sig disappears or
-// changes on screen, up to dialogClearWait.
-func (p *Plugin) waitDialogChange(ctx context.Context, termAddr, sig string) bool {
+// waitDialogResolved polls up to dialogClearWait until either a different
+// dialog appears on screen, or the current dialog disappears and the backend's
+// OSC 7501 status is no longer modal-blocked.
+func (p *Plugin) waitDialogResolved(ctx context.Context, termAddr, sig string) bool {
 	deadline := time.NewTimer(dialogClearWait)
 	defer deadline.Stop()
 	tick := time.NewTicker(readyPollStep)
 	defer tick.Stop()
+	sawCleared := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -1562,7 +1565,18 @@ func (p *Plugin) waitDialogChange(ctx context.Context, termAddr, sig string) boo
 			continue
 		}
 		ss := AnalyzeScreen(screen)
-		if ss.Dialog == nil || ss.Dialog.Signature() != sig {
+		if ss.Dialog != nil {
+			if sawCleared || ss.Dialog.Signature() != sig {
+				return true
+			}
+			continue
+		}
+		sawCleared = true
+		termInfo, gerr := p.backend.Get(ctx, termAddr)
+		if gerr != nil {
+			continue
+		}
+		if termInfo.Status == nil || termInfo.Status.State != "blocked" || isNonModalBlockedStatus(termInfo.Status) {
 			return true
 		}
 	}

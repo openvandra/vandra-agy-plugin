@@ -350,7 +350,7 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 		}
 	})
 
-	t.Run("consecutive identical dialogs after clearing are each prompted", func(t *testing.T) {
+	t.Run("consecutive dialogs beyond four and stale OSC status after screen clears", func(t *testing.T) {
 		dialogNum := 0
 		backend := &fakeBlockedBackend{
 			term: herdr.Terminal{
@@ -361,14 +361,24 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 			screens: []string{approvalScreen},
 			onKeys: func(b *fakeBlockedBackend, _ []string) {
 				dialogNum++
-				if dialogNum == 1 {
-					// First dialog clears, then an identical second dialog appears.
-					b.screens = []string{approvePlanIdleScreen, approvalScreen}
+				if dialogNum < 5 {
+					// Alternate distinct/identical dialogs; first clear briefly to idle then re-open.
+					nextScreen := strings.Replace(approvalScreen, "Allow execution", "Allow step "+string(rune('0'+dialogNum)), 1)
+					if dialogNum == 2 {
+						nextScreen = approvalScreen
+					}
+					b.screens = []string{nextScreen}
 					b.screenIdx = 0
 				} else {
-					b.term.Status = &herdr.Status{State: "idle"}
+					// Screen clears immediately, while OSC 7501 status lags by 25ms.
 					b.screens = []string{approvePlanIdleScreen}
 					b.screenIdx = 0
+					go func() {
+						time.Sleep(25 * time.Millisecond)
+						b.mu.Lock()
+						b.term.Status = &herdr.Status{State: "idle"}
+						b.mu.Unlock()
+					}()
 				}
 			},
 		}
@@ -396,14 +406,14 @@ func TestSendTextGuardsAgainstRealAndUnrecognizedDialogs(t *testing.T) {
 			_ = p2nR.Close()
 		})
 
-		if err := p.sendText(t.Context(), "1", "t1", "after two dialogs"); err != nil {
+		if err := p.sendText(t.Context(), "1", "t1", "after five dialogs"); err != nil {
 			t.Fatalf("sendText = %v", err)
 		}
-		if asked != 2 {
-			t.Fatalf("asked = %d, want 2", asked)
+		if asked != 5 {
+			t.Fatalf("asked = %d, want 5", asked)
 		}
-		if len(backend.sends) != 1 || backend.sends[0] != "after two dialogs" {
-			t.Fatalf("sends = %v, want [after two dialogs]", backend.sends)
+		if len(backend.sends) != 1 || backend.sends[0] != "after five dialogs" {
+			t.Fatalf("sends = %v, want [after five dialogs]", backend.sends)
 		}
 	})
 
